@@ -12,16 +12,24 @@ number, a string delimiter) is wrapped so it also consumes any trailing
 whitespace, so ordinary formatted JSON with spaces, tabs, and newlines
 between tokens parses the same as compact JSON.
 
+Error formatting and the interactive REPL below are `parsemonad.format_result`
+and `parsemonad.repl` -- this file doesn't hand-roll either; see those
+functions' docstrings for what they do generically, for any grammar.
+
 Run this file directly to see it parse a formatted JSON document and
 print a couple of well-placed errors on malformed input:
 
     python3 examples/json_parser.py
+
+Or pass `--repl` to get an interactive prompt instead:
+
+    python3 examples/json_parser.py --repl
 """
 import re
 from typing import Callable, Dict, List, Union
 from parsemonad import (
-    BoundedString, ParseResult, Position, adapt, between, chain, either, eof,
-    label, lazy, literal, offset_to_location, regex, start_of, until,
+    ParseResult, Position, adapt, between, chain, either, eof, format_result,
+    label, lazy, literal, regex, repl, until,
 )
 
 
@@ -80,47 +88,23 @@ parse_json = label("JSON", adapt(lambda parts: parts[1], chain(ws, json_value, e
 
 
 def print_result(source: str) -> None:
-    """
-    Parses `source` as JSON and prints either the resulting value or the
-    full ParseError.cause stack, outermost frame first, down to the
-    innermost/most specific cause, with a source-line caret under the
-    deepest frame's offset.
-    """
-    result = parse_json(start_of(source))
-    if result.is_success():
-        value, _ = result.get_value()
-        print(repr(value))
-        return
-
-    frames = []
-    e = result.get_error()
-    while e is not None:
-        frames.append(e)
-        e = e.cause
-    deepest = frames[-1]
-
-    for i, frame in enumerate(frames):
-        prefix = "" if i == 0 else "  caused by: "
-        if frame is deepest:
-            line, col = offset_to_location(BoundedString(source), frame.offset[0])
-            print(f"{prefix}{frame.error} at line {line}, column {col}")
-        else:
-            print(f"{prefix}{frame.error}")
-
-    lo, hi = deepest.offset
-    print(source)
-    print((" " * lo) + ("^" * max(1, hi - lo)))
+    """Prints `format_result(parse_json, source)` -- see that function's docstring."""
+    print(format_result(parse_json, source))
 
 
 if __name__ == "__main__":
-    print_result("""
+    import sys
+    if "--repl" in sys.argv:
+        repl(parse_json, prompt="json> ")
+    else:
+        print_result("""
 {
   "a": 1,
   "b": [1, 2, 3],
   "c": {"d": null}
 }
 """.strip())
-    print()
-    print_result("[1, 2, 3,]")
-    print()
-    print_result('{"a": 1, "b": tru}')
+        print()
+        print_result("[1, 2, 3,]")
+        print()
+        print_result('{"a": 1, "b": tru}')

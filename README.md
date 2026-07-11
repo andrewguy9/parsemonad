@@ -257,6 +257,42 @@ pattern applied throughout — it parses ordinary formatted JSON (spaces,
 tabs, newlines between tokens) as well as the compact form, with the same
 error-message quality either way.
 
+### Formatting errors and building a REPL
+
+Every grammar ends up writing the same few lines to actually look at what
+it produced: walk `.cause`, print each frame, draw a caret under the
+deepest one — and often a tiny `input()` loop around that to poke at the
+grammar interactively. `parsemonad` provides these directly, so that
+boilerplate doesn't have to be rewritten per grammar:
+
+```python
+from parsemonad import format_error, format_result, repl
+
+# format_result runs a parser against a source string and formats the
+# outcome -- repr(value) on success, or the full .cause stack with a
+# source-line caret on failure -- as a string (print/log/assert on it
+# yourself; it doesn't print for you).
+print(format_result(parse_json, '[1,2,]'))
+# Failed to parse JSON
+#   caused by: Failed to parse a JSON value
+#   caused by: Failed to parse list
+#   caused by: Failed to parse a JSON value at line 1, column 6
+# [1,2,]
+#      ^
+
+# format_error does the same, but takes a ParseError directly, for when
+# you already have one from elsewhere.
+
+# repl(parser) is a minimal interactive loop: reads a line, parses it,
+# prints format_result's output, repeats until EOF/Ctrl-C/:q.
+repl(parse_json)
+```
+
+`examples/json_parser.py` uses both directly (`python3 examples/json_parser.py
+--repl` for the interactive prompt) rather than hand-rolling its own
+formatter, and `format_error`/`format_result` are what's actually under
+the hood of every error transcript shown earlier in this README.
+
 ## Design notes
 
 `parsemonad` grew out of a concrete bug: a parser combinator that decides

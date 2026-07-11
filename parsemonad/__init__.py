@@ -14,6 +14,8 @@ __all__ = [
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "until", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
+    # diagnostics
+    "format_error", "format_result", "repl",
 ]
 
 ############
@@ -1148,6 +1150,86 @@ def chainr(
             return result
         return ParseResult(default, pos)
     return parses_chainr
+
+##########################################
+# Diagnostics: formatting, REPLs on top  #
+##########################################
+# Every grammar built with this library ends up writing the same few
+# lines to actually look at what it produced: walk ParseError.cause,
+# print each frame, draw a caret under the deepest one, and often a tiny
+# input()-loop wrapped around that to poke at the grammar interactively.
+# These are specific to string-backed parsers (they need BoundedString
+# and offset_to_location, both string-only), unlike the combinators
+# above, which stay generic over any Position[BXS].
+
+def format_error(err: ParseError, source: str) -> str:
+    """
+    Formats `err` -- and its full `.cause` chain -- as a multi-line
+    string: one line per frame, outermost first, each `caused by`-
+    prefixed except the first, with the deepest (most specific) frame
+    getting a `line, column` position and a source-line caret underneath
+    the whole thing.
+
+    `source` must be the same string `err` was produced against -- the
+    caret and line/column are computed from `err`'s absolute offsets
+    into it, via `offset_to_location`.
+    """
+    frames: List[ParseError] = []
+    e: Optional[ParseError] = err
+    while e is not None:
+        frames.append(e)
+        e = e.cause
+    deepest = frames[-1]
+
+    lines = []
+    for i, frame in enumerate(frames):
+        prefix = "" if i == 0 else "  caused by: "
+        if frame is deepest:
+            line, col = offset_to_location(BoundedString(source), frame.offset[0])
+            lines.append(f"{prefix}{frame.error} at line {line}, column {col}")
+        else:
+            lines.append(f"{prefix}{frame.error}")
+
+    lo, hi = deepest.offset
+    lines.append(source)
+    lines.append((" " * lo) + ("^" * max(1, hi - lo)))
+    return "\n".join(lines)
+
+def format_result(parser: Callable[[Position[str]], ParseResult[A, str]], source: str) -> str:
+    """
+    Runs `parser` against `source` and formats the outcome as a string:
+    `repr(value)` on success, or `format_error(...)` on failure. Returns
+    a string rather than printing so the caller decides what to do with
+    it -- print it, log it, assert against it in a test.
+    """
+    result = parser(start_of(source))
+    if result.is_success():
+        value, _ = result.get_value()
+        return repr(value)
+    return format_error(result.get_error(), source)
+
+def repl(parser: Callable[[Position[str]], ParseResult[A, str]], prompt: str = "parse> ") -> None:
+    """
+    Runs an interactive read-eval-print loop: reads a line, parses it
+    with `parser`, prints the result via `format_result`, and repeats
+    until end-of-input (Ctrl-D), Ctrl-C, or a line consisting of `:q` or
+    `:quit`. Blank lines are skipped rather than parsed.
+
+    A minimal way to poke at a grammar while developing it -- `repl(my_parser)`
+    is the whole setup.
+    """
+    print("Type input to parse, :q to quit.")
+    while True:
+        try:
+            source = input(prompt)
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if source.strip() in (":q", ":quit"):
+            break
+        if not source.strip():
+            continue
+        print(format_result(parser, source))
 
 # Cool ideas:
 # 1. bld functions could by lazy, so you only call them when the ParseResult.get_value() is called.
