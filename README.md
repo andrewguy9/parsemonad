@@ -252,6 +252,11 @@ grammar (like the JSON example above) tolerant of whitespace between
 tokens, without `parsemonad` itself taking a position on what
 "insignificant" means.
 
+See `examples/json_parser.py` for the full JSON grammar above with this
+pattern applied throughout — it parses ordinary formatted JSON (spaces,
+tabs, newlines between tokens) as well as the compact form, with the same
+error-message quality either way.
+
 ## Design notes
 
 `parsemonad` grew out of a concrete bug: a parser combinator that decides
