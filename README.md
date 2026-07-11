@@ -1,20 +1,36 @@
 # parsemonad
 
-A parser combinator library for Python: build a parser for a real grammar
-out of small, typed, composable pieces — instead of a hand-rolled
-recursive-descent function or a regex you're afraid to touch — and get a
-real, multi-frame error trace for free when input doesn't match.
+`parsemonad` is a parser combinator library for Python: build a parser
+for a real grammar out of small, typed, composable pieces — instead of a
+hand-rolled recursive-descent function or a regex you're afraid to
+touch — and get a real, multi-frame error trace for free when input
+doesn't match. A JSON parser, complete with recursive grammar rules,
+forward references, and structured error reporting, is about 30 lines
+(see below).
 
-A JSON parser, complete with recursive grammar rules, forward references,
-and structured error reporting, is about 30 lines (see below). It's
-built entirely out of ordinary generic functions, so a type checker
-follows it end to end: `mypy` knows that `json_number` produces a
-`float`, that `json_object` produces a `Dict[str, JsonValue]`, and will
-flag it if a combinator is wired to the wrong shape — no `Any` boundary
-where the parser stops being able to tell you anything.
+**You need this because parsing beats validating.** A validator looks at
+a `dict` (or a string, or a blob of bytes) and returns `bool` — and
+every function downstream still holds the same unstructured `dict`, so
+it has to re-check the same invariants, forever, because the type
+system doesn't remember that the check ever happened. A parser instead
+*refines* untrusted input into a real type: once `parsemonad` has parsed
+something as a `JsonValue`, you have a `JsonValue` — a `Union[None,
+bool, float, str, List[JsonValue], Dict[str, JsonValue]]` — not a `dict`
+you're trusting out of habit. This is Alexis King's ["Parse, don't
+validate"](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/),
+and the older "make illegal states unrepresentable" principle it builds
+on: push the checking to the boundary, once, and let the type checker
+carry the guarantee everywhere past that point instead of re-deriving it
+by convention at every call site.
 
-And when parsing fails, you don't get a single flat "parse error at
-position 12." You get a stack trace, in the same sense a language runtime
+`parsemonad` is built for that boundary. It's ordinary generic
+functions all the way down, so a type checker follows a grammar end to
+end: `mypy` knows `json_number` produces a `float`, `json_object`
+produces a `Dict[str, JsonValue]`, and flags it if a combinator is wired
+to the wrong shape — no `Any` gap where the parser stops being able to
+tell you anything. And when parsing fails, you don't get a single flat
+"parse error at position 12" that leaves you re-deriving what actually
+went wrong; you get a stack trace, in the same sense a language runtime
 gives you one — from the top-level construct that failed, down through
 every named grammar rule in progress, to the exact token that broke and
 where it is in the source:
@@ -27,20 +43,6 @@ Failed to parse JSON
 [1,2,]
      ^
 ```
-
-That trace isn't bolted on after the fact — it falls out of how the
-library decides whether a failed alternative should be silently retried
-or treated as a hard error (see "Why," below). Most parser-combinator
-libraries either backtrack unconditionally, which quietly swallows real
-errors deep inside a grammar and reports the wrong thing, or bolt on
-backtracking control with a flag that every combinator has to remember
-to forward correctly. `parsemonad` takes the approach from Parsec (and
-the Hutton & Meijer paper it's ultimately descended from) instead:
-whether a branch failure is "just try the next alternative" or "this is
-a real error, stop" is decided by comparing *positions* — did the
-failing branch consume any input before it died — recomputed fresh at
-each decision point, not threaded by hand through every wrapper (see
-"How it works," below).
 
 ## Install
 
@@ -56,6 +58,19 @@ pytest
 ```
 
 ## How it works
+
+That trace isn't bolted on after the fact — it falls out of how the
+library decides whether a failed alternative should be silently retried
+or treated as a hard error. Most parser-combinator libraries either
+backtrack unconditionally, which quietly swallows real errors deep
+inside a grammar and reports the wrong thing, or bolt on backtracking
+control with a flag that every combinator has to remember to forward
+correctly. `parsemonad` takes the approach from Parsec (and the Hutton &
+Meijer paper it's ultimately descended from) instead: whether a branch
+failure is "just try the next alternative" or "this is a real error,
+stop" is decided by comparing *positions* — did the failing branch
+consume any input before it died — recomputed fresh at each decision
+point, not threaded by hand through every wrapper.
 
 - **Position-based backtracking, not a flag.** `either`, `zero_or_more`,
   and `optional` decide whether to swallow a branch's failure or
