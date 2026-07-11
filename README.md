@@ -179,13 +179,78 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `one_or_more(parser)` | Like `zero_or_more`, but fails if zero matches occur. |
 | `optional(parser, bottom)` | `parser`, or `bottom()` if it fails without progress. A failure with progress still propagates. |
 | `until(terminator, element_parser, separator_parser=None)` | Repeatedly parses `element_parser` (optionally separated by `separator_parser`) until `terminator` matches (peeked, not consumed). |
+| `sepby1(element_parser, separator_parser)` | One or more `element_parser`s separated by `separator_parser`, with no terminator to check for — stops cleanly on the first no-progress failure. Prefer `until` when there's a specific terminator token to look for. |
+| `sepby(element_parser, separator_parser)` | Like `sepby1`, but succeeds with an empty result instead of failing when nothing matches. |
 | `between(open_parser, inside_parser, close_parser)` | Parses `inside_parser` bracketed by `open_parser`/`close_parser`, keeping only the inside value. |
+| `chainl1(p, op)` | One or more `p`s separated by `op`, folded left-associatively using the combining function each `op` match returns. |
+| `chainr1(p, op)` | Like `chainl1`, but folds right-associatively. |
+| `chainl(p, op, default)` / `chainr(p, op, default)` | Like `chainl1`/`chainr1`, but return `default` instead of failing when `p` doesn't match at all. |
 | `entire(parser)` | Requires `parser` to consume all remaining input. |
 | `eof` | Succeeds only at the end of input; use as the last step of a top-level `chain(...)`. |
 | `adapt(bld, parser)` | Transforms a successful parse's value with `bld`. |
 | `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`. |
 | `lazy(get_parser)` | Defers building a parser until first use — needed for recursive grammars. |
 | `uncurry(f)` | Converts an `f(a, b, ...)` into `f((a, b, ...))`, for feeding `chain`'s tuple results into ordinary functions. |
+
+### Building an expression parser: `chainl1`/`chainr1`
+
+`chainl1`/`chainr1` exist because operator precedence and associativity —
+the thing every arithmetic/logic-expression grammar needs — is otherwise
+easy to get subtly wrong (left-recursive grammars don't terminate; naive
+right-recursive ones associate the wrong way). `op` returns a *function*,
+not just a token, so the fold happens automatically:
+
+```python
+import re
+from parsemonad import adapt, chainl1, either, literal, regex, start_of
+
+nat = adapt(lambda s: int(s.slice()), regex(re.compile(r"\d+")))
+addop = either(
+    adapt(lambda _: (lambda a, b: a + b), literal("+")),
+    adapt(lambda _: (lambda a, b: a - b), literal("-")),
+)
+expr = chainl1(nat, addop)
+
+expr(start_of("1-2-3")).get_value()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
+```
+
+An operator matching but its required operand failing — `"1+2+x"` — is a
+real, propagated error pointing at `x`, not a silent "the expression
+ended before the `+`." The same care that motivates `either`'s
+`made_progress` check (see "Why," above) applies here: once `op` has
+matched, the operand that follows is mandatory, not optional to
+backtrack past.
+
+### Whitespace, comments, and other lexical noise
+
+`parsemonad` has no built-in notion of whitespace or comments — no
+combinator assumes text input at all, deliberately, so it stays equally
+usable for binary formats, fixed-width records, or anything else where
+"skip insignificant bytes" doesn't mean "skip spaces." Skipping
+insignificant input between tokens composes from what's already here,
+with a helper you write yourself:
+
+```python
+import re
+from parsemonad import adapt, chain, regex, start_of
+
+def token(skip, parser):
+    """Runs parser, then discards whatever skip matches afterward."""
+    return adapt(lambda pair: pair[0], chain(parser, skip))
+
+ws = regex(re.compile(r"\s*"))
+number = token(ws, regex(re.compile(r"\d+")))  # skips trailing whitespace
+
+number(start_of("42   rest")).get_value()  # (BoundedString("42"), Position at index 5)
+```
+
+`skip` is just another parser — pass a whitespace/comment parser for a
+text grammar, a fixed-width padding parser for a binary one, or
+`adapt(lambda _: None, literal(""))` to make `token` a no-op. Wrapping
+every token-level parser this way is enough to make a whitespace-blind
+grammar (like the JSON example above) tolerant of whitespace between
+tokens, without `parsemonad` itself taking a position on what
+"insignificant" means.
 
 ## Design notes
 
@@ -204,6 +269,23 @@ migrations shaped the current design:
    between, and broke twice in practice when a new wrapper forgot to —
    with `made_progress(start, err)`, computed fresh at each decision
    point from two positions that are always available anyway.
+
+`chainl1`/`chainr1`/`sepby1`/`sepby` (added later) come from Hutton &
+Meijer's ["Monadic Parser
+Combinators"](https://www.cs.nott.ac.uk/~pszgmh/monparsing.pdf) (1996) —
+the paper this whole approach descends from — ported onto `Position`/
+`made_progress` instead of the paper's list-of-results/`backtrackable`
+model. Porting them surfaced a real bug worth noting: the first
+implementation gated "did the operand/element after a matched operator/
+separator fail" on `made_progress` computed from *before* the operator
+was tried, which only worked by accident because every operator in the
+first round of tests happened to consume input. A zero-width operator
+(matches without consuming anything) exposed that the check was wrong —
+once the operator has matched, what follows is mandatory and must always
+propagate on failure, not something to re-evaluate for "did *this*
+attempt make progress." Fixed the same way `chain` already handles it:
+unconditional propagation once an earlier step in the same sequence has
+succeeded.
 
 ## License
 

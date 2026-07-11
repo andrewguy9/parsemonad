@@ -4,8 +4,13 @@ from parsemonad import (
     BoundedString,
     Position,
     Store,
+    adapt,
     between,
     chain,
+    chainl,
+    chainl1,
+    chainr,
+    chainr1,
     either,
     entire,
     eof,
@@ -15,6 +20,8 @@ from parsemonad import (
     one_or_more,
     optional,
     regex,
+    sepby,
+    sepby1,
     start_of,
     until,
     zero_or_more,
@@ -415,3 +422,204 @@ def test_between():
     test_str6 = start_of("()")
     result6 = parse_between(test_str6)
     assert result6.is_error()
+
+
+def _int_literal():
+    return adapt(lambda s: int(s.slice()), regex(re.compile(r"\d+")))
+
+
+def test_sepby1():
+    nat = _int_literal()
+    comma = literal(",")
+    parser = sepby1(nat, comma)
+
+    result1 = parser(start_of("1,2,3"))
+    assert result1.is_success()
+    value1, remaining1 = result1.get_value()
+    assert value1.slice() == [1, 2, 3]
+    assert remaining1.remaining_len() == 0
+
+    # A single element, no separator, is still a valid (length-1) sequence.
+    result2 = parser(start_of("42"))
+    assert result2.is_success()
+    value2, remaining2 = result2.get_value()
+    assert value2.slice() == [42]
+    assert remaining2.remaining_len() == 0
+
+    # Trailing content after the last clean separator+element pair is left
+    # unconsumed, not swallowed or errored on.
+    result3 = parser(start_of("1,2,3-rest"))
+    assert result3.is_success()
+    value3, remaining3 = result3.get_value()
+    assert value3.slice() == [1, 2, 3]
+    assert remaining3.index == 5
+
+    # No element at all: sepby1 fails (it requires at least one).
+    result4 = parser(start_of("nope"))
+    assert result4.is_error()
+
+    # A trailing separator with nothing valid after it is a real,
+    # propagated error -- not a silent "the list ended before the comma"
+    # the way a naive implementation might treat it.
+    result5 = parser(start_of("1,2,"))
+    assert result5.is_error()
+    assert made_progress(start_of("1,2,"), result5.get_error())
+
+
+def test_sepby():
+    nat = _int_literal()
+    comma = literal(",")
+    parser = sepby(nat, comma)
+
+    result1 = parser(start_of("1,2,3"))
+    assert result1.is_success()
+    value1, remaining1 = result1.get_value()
+    assert value1.slice() == [1, 2, 3]
+    assert remaining1.remaining_len() == 0
+
+    # Unlike sepby1, zero elements succeeds with an empty result.
+    result2 = parser(start_of("nope"))
+    assert result2.is_success()
+    value2, remaining2 = result2.get_value()
+    assert len(value2) == 0
+    assert remaining2.index == 0
+
+
+def test_sepby1_between():
+    """Matches Hutton & Meijer's `ints` example (sec 4.2): a bracketed, comma-separated list of integers."""
+    nat = _int_literal()
+    ints = between(literal("["), sepby1(nat, literal(",")), literal("]"))
+
+    result = ints(start_of("[1,42,17]"))
+    assert result.is_success()
+    value, remaining = result.get_value()
+    assert value.slice() == [1, 42, 17]
+    assert remaining.remaining_len() == 0
+
+    assert ints(start_of("[]")).is_error()  # sepby1 requires at least one element.
+
+
+def test_chainl1():
+    """Matches Hutton & Meijer's left-associative `expr` example (sec 4.3)."""
+    nat = _int_literal()
+    addop = either(
+        adapt(lambda _: (lambda a, b: a + b), literal("+")),
+        adapt(lambda _: (lambda a, b: a - b), literal("-")),
+    )
+    expr = chainl1(nat, addop)
+
+    result1 = expr(start_of("1+2-3"))
+    assert result1.is_success()
+    value1, remaining1 = result1.get_value()
+    assert value1 == 0  # (1+2)-3, left-associative.
+    assert remaining1.remaining_len() == 0
+
+    result2 = expr(start_of("1-2-3"))
+    value2, _ = result2.get_value()
+    assert value2 == -4  # (1-2)-3, not 1-(2-3) = 2.
+
+    # A single operand with no operator is still valid.
+    result3 = expr(start_of("42"))
+    value3, _ = result3.get_value()
+    assert value3 == 42
+
+    # No operand at all: chainl1 fails (it requires at least one).
+    assert expr(start_of("+1")).is_error()
+
+    # Operator matches, but the operand that must follow is malformed: a
+    # real, propagated error pointing at the malformed operand -- not a
+    # silent "the expression ended before the +".
+    result4 = expr(start_of("1+2+x"))
+    assert result4.is_error()
+    err4 = result4.get_error()
+    assert "did not match" in err4.error
+    assert err4.offset[0] == 4  # points at 'x', not at the start of the expression.
+
+
+def test_chainl():
+    nat = _int_literal()
+    addop = adapt(lambda _: (lambda a, b: a + b), literal("+"))
+    expr = chainl(nat, addop, 0)
+
+    result1 = expr(start_of("1+2+3"))
+    value1, _ = result1.get_value()
+    assert value1 == 6
+
+    # No operand at all: chainl returns the default instead of failing.
+    result2 = expr(start_of("abc"))
+    assert result2.is_success()
+    value2, remaining2 = result2.get_value()
+    assert value2 == 0
+    assert remaining2.index == 0
+
+
+def test_chainr1():
+    """Right-associativity, e.g. exponentiation: 2^3^2 = 2^(3^2) = 512, not (2^3)^2 = 64."""
+    nat = _int_literal()
+    expop = adapt(lambda _: (lambda a, b: a ** b), literal("^"))
+    expr = chainr1(nat, expop)
+
+    result1 = expr(start_of("2^3^2"))
+    assert result1.is_success()
+    value1, remaining1 = result1.get_value()
+    assert value1 == 512
+    assert remaining1.remaining_len() == 0
+
+    result2 = expr(start_of("4^2"))
+    value2, _ = result2.get_value()
+    assert value2 == 16
+
+    result3 = expr(start_of("7"))
+    value3, _ = result3.get_value()
+    assert value3 == 7
+
+    assert expr(start_of("^2")).is_error()
+
+    # Operator matches, but the operand that must follow is malformed:
+    # propagates as a real error.
+    result4 = expr(start_of("2^3^x"))
+    assert result4.is_error()
+    err4 = result4.get_error()
+    assert "did not match" in err4.error
+
+
+def test_chainr():
+    nat = _int_literal()
+    expop = adapt(lambda _: (lambda a, b: a ** b), literal("^"))
+    expr = chainr(nat, expop, 1)
+
+    result1 = expr(start_of("2^3^2"))
+    value1, _ = result1.get_value()
+    assert value1 == 512
+
+    result2 = expr(start_of("abc"))
+    assert result2.is_success()
+    value2, remaining2 = result2.get_value()
+    assert value2 == 1
+    assert remaining2.index == 0
+
+
+def test_zero_width_separator_regression():
+    """
+    Regression case: a zero-width op/separator (matches without consuming
+    anything) must not make "the mandatory step after it failed" look the
+    same as "there was no next step at all." chainl1/chainr1/sepby1
+    originally gated the *mandatory* follow-on failure on made_progress
+    computed from the position *before* the operator/separator was tried,
+    which happened to work only because every op/separator in the earlier
+    tests consumed something -- a zero-width one exposes that this was
+    the wrong check: once the operator/separator itself has matched, the
+    step after it is a commitment, not an alternative to quietly abandon.
+    """
+    nat = _int_literal()
+    zero_width_op = adapt(lambda _: (lambda a, b: a + b), literal(""))
+    zero_width_sep = literal("")
+
+    r1 = chainl1(nat, zero_width_op)(start_of("1x"))
+    assert r1.is_error(), r1
+
+    r2 = chainr1(nat, zero_width_op)(start_of("1x"))
+    assert r2.is_error(), r2
+
+    r3 = sepby1(nat, zero_width_sep)(start_of("1x"))
+    assert r3.is_error(), r3

@@ -13,6 +13,7 @@ __all__ = [
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "until", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
+    "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
 ]
 
 ############
@@ -922,6 +923,85 @@ def until(
         return ParseResult(BoundedArray(results), current)
     return parses_until
 
+def sepby1(
+    element_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    separator_parser: Callable[[Position[BXS]], ParseResult[C, BXS]],
+    ) -> Callable[[Position[BXS]], ParseResult[BoundedArray[A], BXS]]:
+    """
+    Returns a sized-parser that parses one or more `element_parser`s
+    separated by `separator_parser`, whose results are discarded. Fails if
+    the first element doesn't match; otherwise keeps matching
+    `separator_parser` then `element_parser` pairs until one of them fails
+    without progress (see `made_progress`) -- at which point the sequence
+    is over and the elements matched so far are returned successfully,
+    rewound to just past the last successful element.
+
+    Unlike `until`, there is no terminator to peek at first, so `sepby1`
+    can't distinguish "no more separators" from "a separator was found but
+    the terminator I'd stop at hasn't shown up yet" the way `until` can --
+    it simply stops at the first place a `separator_parser`-then-
+    `element_parser` attempt doesn't pan out. This is the right tool for a
+    separated sequence with nothing else to look for after it (e.g. inside
+    `between(...)`, or at the end of input); if there's a specific
+    terminator token to check for, prefer `until`, which can tell a
+    genuine end from a malformed continuation and propagate the latter as
+    a real error instead of silently stopping short.
+
+    A separator failure without progress ends the sequence quietly (an
+    ordinary "no more separators"). But once a separator has matched, the
+    element that must follow it is mandatory: its failure always
+    propagates, regardless of whether that element's own parse attempt
+    made progress by itself -- otherwise a zero-width `separator_parser`
+    (one that matches without consuming anything) would make a genuine
+    "malformed element after a valid separator" indistinguishable from
+    "no more separators," the exact ambiguity `sepby1`/`until` exist to
+    resolve correctly (see `until`'s docstring for the original version of
+    this problem, with `separated_by`).
+    """
+    def parses_sepby1(p: Position[BXS]) -> ParseResult[BoundedArray[A], BXS]:
+        first_result = element_parser(p)
+        if first_result.is_error():
+            return ParseResult(first_result.get_error(), p)
+        first_value, current = first_result.get_value()
+        results: List[A] = [first_value]
+        while True:
+            attempt_start = current
+            sep_result = separator_parser(current)
+            if sep_result.is_error():
+                err = sep_result.get_error()
+                if made_progress(attempt_start, err):
+                    return ParseResult(err, p)
+                break
+            _, after_sep = sep_result.get_value()
+            elem_result = element_parser(after_sep)
+            if elem_result.is_error():
+                # Mandatory once the separator matched -- always propagate
+                # (see docstring).
+                return ParseResult(elem_result.get_error(), p)
+            value, current = elem_result.get_value()
+            results.append(value)
+        return ParseResult(BoundedArray(results), current)
+    return parses_sepby1
+
+def sepby(
+    element_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    separator_parser: Callable[[Position[BXS]], ParseResult[C, BXS]],
+    ) -> Callable[[Position[BXS]], ParseResult[BoundedArray[A], BXS]]:
+    """
+    Like `sepby1`, but succeeds with an empty result instead of failing
+    when `element_parser` doesn't match at all.
+    """
+    p1 = sepby1(element_parser, separator_parser)
+    def parses_sepby(p: Position[BXS]) -> ParseResult[BoundedArray[A], BXS]:
+        result = p1(p)
+        if result.is_success():
+            return result
+        err = result.get_error()
+        if made_progress(p, err):
+            return result
+        return ParseResult(BoundedArray([]), p)
+    return parses_sepby
+
 def between(
         open_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
         inside_parser: Callable[[Position[BXS]], ParseResult[B, BXS]],
@@ -937,6 +1017,137 @@ def between(
     )
     inside = adapt(uncurry(lambda open, inside, close: inside), combined)
     return inside
+
+def chainl1(
+    p: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    op: Callable[[Position[BXS]], ParseResult[Callable[[A, A], A], BXS]],
+    ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """
+    Parses one or more `p`s separated by `op`, and folds them left-
+    associatively using the combining function each `op` match returns --
+    `p1 op1 p2 op2 p3` becomes `op2(op1(p1, p2), p3)`, exactly the shape
+    a left-associative binary operator (`+`, `-`, function application)
+    needs. From Hutton & Meijer, "Monadic Parser Combinators," section 4.3.
+
+    `op` returning a *function* rather than e.g. an operator symbol is
+    what lets this fold immediately instead of building an intermediate
+    list of `(op, operand)` pairs for the caller to walk afterward --
+    typically `op` is `adapt(lambda _: operator.add, literal("+"))` or
+    similar, discarding the matched token and keeping only what it means.
+
+    Stops (without failing `chainl1` itself) the first time `op` fails
+    without progress (see `made_progress`) -- an ordinary "no more
+    operators" end of the chain. But once `op` has matched, the operand
+    that must follow it is mandatory: its failure always propagates,
+    regardless of whether that operand's own parse attempt made progress
+    by itself. `made_progress` is the right question for "should I try a
+    different alternative here" (deciding whether the chain is over), but
+    the operand after a matched operator isn't an alternative to fall back
+    from -- it's a commitment `op` already made, the same way a later step
+    in a `chain` is a commitment once an earlier step has succeeded. (A
+    zero-width `op` that matches without consuming anything would
+    otherwise make this indistinguishable from "no more operators" if
+    checked the same way.)
+    """
+    def parses_chainl1(p_pos: Position[BXS]) -> ParseResult[A, BXS]:
+        first_result = p(p_pos)
+        if first_result.is_error():
+            return ParseResult(first_result.get_error(), p_pos)
+        acc, current = first_result.get_value()
+        while True:
+            attempt_start = current
+            op_result = op(current)
+            if op_result.is_error():
+                err = op_result.get_error()
+                if made_progress(attempt_start, err):
+                    return ParseResult(err, p_pos)
+                break
+            f, after_op = op_result.get_value()
+            operand_result = p(after_op)
+            if operand_result.is_error():
+                # Mandatory once `op` matched -- always propagate (see docstring).
+                return ParseResult(operand_result.get_error(), p_pos)
+            operand, current = operand_result.get_value()
+            acc = f(acc, operand)
+        return ParseResult(acc, current)
+    return parses_chainl1
+
+def chainl(
+    p: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    op: Callable[[Position[BXS]], ParseResult[Callable[[A, A], A], BXS]],
+    default: A,
+    ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """Like `chainl1`, but returns `default` (consuming nothing) instead of failing if `p` doesn't match at all."""
+    p1 = chainl1(p, op)
+    def parses_chainl(pos: Position[BXS]) -> ParseResult[A, BXS]:
+        result = p1(pos)
+        if result.is_success():
+            return result
+        err = result.get_error()
+        if made_progress(pos, err):
+            return result
+        return ParseResult(default, pos)
+    return parses_chainl
+
+def chainr1(
+    p: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    op: Callable[[Position[BXS]], ParseResult[Callable[[A, A], A], BXS]],
+    ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """
+    Like `chainl1`, but folds right-associatively: `p1 op1 p2 op2 p3`
+    becomes `op1(p1, op2(p2, p3))` -- the shape a right-associative binary
+    operator (exponentiation, cons-style list construction) needs.
+
+    Implemented directly recursively (per Hutton & Meijer section 4.3)
+    rather than iteratively, since the right fold naturally wants the
+    rightmost operand resolved first.
+
+    Once `op` has matched, the operand that must follow it is mandatory --
+    its failure always propagates, regardless of whether that operand's
+    own parse attempt made progress by itself (see `made_progress`).
+    `made_progress` is the right question for "should I try a different
+    alternative here," but the operand after a matched operator isn't an
+    alternative to fall back from; it's a commitment `op` already made, the
+    same way a later step in a `chain` is a commitment once an earlier
+    step has succeeded.
+    """
+    def parses_chainr1(pos: Position[BXS]) -> ParseResult[A, BXS]:
+        first_result = p(pos)
+        if first_result.is_error():
+            return ParseResult(first_result.get_error(), pos)
+        x, current = first_result.get_value()
+        op_result = op(current)
+        if op_result.is_error():
+            err = op_result.get_error()
+            if made_progress(current, err):
+                return ParseResult(err, pos)
+            return ParseResult(x, current)
+        f, after_op = op_result.get_value()
+        rest_result = parses_chainr1(after_op)
+        if rest_result.is_error():
+            # Mandatory once `op` matched -- always propagate, not just
+            # when the failure itself made progress (see docstring).
+            return ParseResult(rest_result.get_error(), pos)
+        y, remaining = rest_result.get_value()
+        return ParseResult(f(x, y), remaining)
+    return parses_chainr1
+
+def chainr(
+    p: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    op: Callable[[Position[BXS]], ParseResult[Callable[[A, A], A], BXS]],
+    default: A,
+    ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """Like `chainr1`, but returns `default` (consuming nothing) instead of failing if `p` doesn't match at all."""
+    p1 = chainr1(p, op)
+    def parses_chainr(pos: Position[BXS]) -> ParseResult[A, BXS]:
+        result = p1(pos)
+        if result.is_success():
+            return result
+        err = result.get_error()
+        if made_progress(pos, err):
+            return result
+        return ParseResult(default, pos)
+    return parses_chainr
 
 # Cool ideas:
 # 1. bld functions could by lazy, so you only call them when the ParseResult.get_value() is called.
