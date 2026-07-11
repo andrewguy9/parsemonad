@@ -11,9 +11,32 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Andrew Thomson" }]
 dependencies = []
+keywords = ["parser", "parser-combinator", "parsec", "parsing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Text Processing :: General",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/andrewguy9/parsemonad"
+Repository = "https://github.com/andrewguy9/parsemonad"
+Issues = "https://github.com/andrewguy9/parsemonad/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
 include = ["parsemonad*"]
+
+[tool.setuptools.package-data]
+parsemonad = ["py.typed"]
