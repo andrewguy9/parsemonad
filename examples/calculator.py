@@ -14,18 +14,34 @@ operators -- returns a thunk, so parsing IS compiling: `parse_calc("2+3")`
 hands back a zero-argument function that computes `5.0` when called,
 not a data structure describing "2 + 3" that still needs a second pass.
 
-The grammar handles the standard ambiguity of `-` meaning two different
+Precedence is encoded directly in the grammar's shape, from tightest-
+binding to loosest, each level built out of the one above it -- the
+standard "precedence climbing" technique:
+
+    level 0 (tightest): atom  = number | "(" expr ")" | "-" atom
+    level 1:            term  = atom (("*" | "/") atom)*
+    level 2 (loosest):  expr  = term (("+" | "-") term)*
+
+Each level can only ever be built *from* the level above, never from
+its own level or below -- `term` is built from `atom`s chained by `*`/`/`,
+never from a bare `expr` -- which is what makes `2 + 3 * 4` parse as
+`2 + (3 * 4)` rather than `(2 + 3) * 4`: `*` only ever gets to see `atom`s
+as its operands, so it grabs the `3` and `4` before `+` (working one
+level up, at `expr`) ever combines anything.
+
+This also resolves the standard ambiguity of `-` meaning two different
 things depending on position:
 
-  - infix subtraction, at the `+`/`-` precedence level (`3 - 2`)
-  - unary negation, binding tighter than any binary operator, so it can
-    prefix any atom: a number, a parenthesized expression, or another
-    unary minus (`-5`, `-(2+3)`, `--5`)
+  - infix subtraction, at the `expr` (loosest) precedence level (`3 - 2`)
+  - unary negation, folded into `atom` (tightest), so it binds tighter
+    than any binary operator and can prefix any atom -- a number, a
+    parenthesized expression, or another unary minus (`-5`, `-(2+3)`, `--5`)
 
-`atom` (numbers, parens, unary minus) is parsed before `term` (`*`, `/`)
-is parsed before `expr` (`+`, `-`) -- the usual precedence-climbing
-shape -- so `-5*2` parses as `(-5)*2`, not `-(5*2)`, and `2-3-4` parses
-left-associatively as `(2-3)-4` via `chainl1`.
+Because unary minus lives at the `atom` level, `-5*2` parses as `(-5)*2`,
+not `-(5*2)`: `*` (at the `term` level) only ever combines `atom`s, and
+`-5` is a complete `atom` by the time `term` sees it. `2-3-4` parses
+left-associatively as `(2-3)-4` via `chainl1`, same as any other
+`chainl1`-built operator level.
 
 Run this file directly to see a handful of expressions evaluated, or
 pass `--repl` for an interactive prompt:
@@ -62,15 +78,18 @@ number = tok(adapt(
 ))
 
 
+# --- level 0 (tightest): atom = number | "(" expr ")" | "-" atom ---
+
 def make_atom() -> Callable:
     return either(number, negation, parenthesized)
 atom = lazy(make_atom)
 
 
-# Unary minus binds tighter than any binary operator: it wraps a single
-# atom's thunk (which may itself be a parenthesized expr or another
-# negation), never a whole `term`/`expr`, so `-5*2` reaches `term` as
-# `(-5)` `*` `2`, not `-` applied to `5*2`.
+# Unary minus wraps a single atom's thunk -- never a whole `term`/`expr` --
+# so it's built entirely at this tightest level. That's what makes it
+# bind tighter than `*`/`/`/`+`/`-`: by the time any binary operator
+# above sees a negated value, `-5` is already a complete, indivisible
+# `atom`, not something a `term`/`expr` operator could split apart.
 negation = adapt(
     lambda parts: (lambda a=parts[1]: -a()),
     chain(tok(literal("-")), atom),
@@ -87,12 +106,18 @@ def binop(symbol: str, combine: Callable[[float, float], float]) -> Callable:
     )
 
 
+# --- level 1: term = atom (("*" | "/") atom)* ---
+# Built from `atom` (level 0) only -- `*`/`/` never get to combine
+# anything looser than an atom, which is why they bind tighter than `+`/`-`.
 mulop = either(binop("*", lambda a, b: a * b), binop("/", lambda a, b: a / b))
-addop = either(binop("+", lambda a, b: a + b), binop("-", lambda a, b: a - b))
-
 term = chainl1(atom, mulop)
 
 
+# --- level 2 (loosest): expr = term (("+" | "-") term)* ---
+# Built from `term` (level 1), so a `term` -- itself already a complete
+# `*`/`/` chain -- is what `+`/`-` combine, e.g. "2 + 3 * 4" reaches this
+# level as `2` `+` `(3 * 4)`, already folded, not as three separate atoms.
+addop = either(binop("+", lambda a, b: a + b), binop("-", lambda a, b: a - b))
 def make_expr() -> Callable:
     return chainl1(term, addop)
 expr = lazy(make_expr)
