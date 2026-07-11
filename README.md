@@ -1,16 +1,46 @@
 # parsemonad
 
-A Parsec-style parser combinator library for Python with position-based
-backtracking and stack-trace-style error messages.
+A parser combinator library for Python: build a parser for a real grammar
+out of small, typed, composable pieces — instead of a hand-rolled
+recursive-descent function or a regex you're afraid to touch — and get a
+real, multi-frame error trace for free when input doesn't match.
 
-Most Python parser-combinator libraries either backtrack unconditionally
-(silently swallowing real errors deep inside a grammar) or bolt on
-backtracking control with a flag that every combinator has to remember to
-forward correctly. `parsemonad` takes the Parsec approach instead:
-whether a failure should be treated as "just try the next alternative" or
-"this is a real error, stop" is decided by comparing *positions* — did
-the failing branch consume anything before it died — recomputed fresh at
-each decision point, not carried by hand through every wrapper.
+A JSON parser, complete with recursive grammar rules, forward references,
+and structured error reporting, is about 30 lines (see below). It's
+built entirely out of ordinary generic functions, so a type checker
+follows it end to end: `mypy` knows that `json_number` produces a
+`float`, that `json_object` produces a `Dict[str, JsonValue]`, and will
+flag it if a combinator is wired to the wrong shape — no `Any` boundary
+where the parser stops being able to tell you anything.
+
+And when parsing fails, you don't get a single flat "parse error at
+position 12." You get a stack trace, in the same sense a language runtime
+gives you one — from the top-level construct that failed, down through
+every named grammar rule in progress, to the exact token that broke and
+where it is in the source:
+
+```
+Failed to parse JSON
+  caused by: Failed to parse a JSON value
+  caused by: Failed to parse list
+  caused by: Failed to parse a JSON value at line 1, column 6
+[1,2,]
+     ^
+```
+
+That trace isn't bolted on after the fact — it falls out of how the
+library decides whether a failed alternative should be silently retried
+or treated as a hard error (see "Why," below). Most parser-combinator
+libraries either backtrack unconditionally, which quietly swallows real
+errors deep inside a grammar and reports the wrong thing, or bolt on
+backtracking control with a flag that every combinator has to remember
+to forward correctly. `parsemonad` takes the approach from Parsec (and
+the Hutton & Meijer paper it's ultimately descended from) instead:
+whether a branch failure is "just try the next alternative" or "this is
+a real error, stop" is decided by comparing *positions* — did the
+failing branch consume any input before it died — recomputed fresh at
+each decision point, not threaded by hand through every wrapper (see
+"How it works," below).
 
 ## Install
 
@@ -25,7 +55,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-## Why
+## How it works
 
 - **Position-based backtracking, not a flag.** `either`, `zero_or_more`,
   and `optional` decide whether to swallow a branch's failure or
@@ -217,7 +247,7 @@ expr(start_of("1-2-3")).get_value()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
 An operator matching but its required operand failing — `"1+2+x"` — is a
 real, propagated error pointing at `x`, not a silent "the expression
 ended before the `+`." The same care that motivates `either`'s
-`made_progress` check (see "Why," above) applies here: once `op` has
+`made_progress` check (see "How it works," above) applies here: once `op` has
 matched, the operand that follows is mandatory, not optional to
 backtrack past.
 
