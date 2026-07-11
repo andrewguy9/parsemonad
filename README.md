@@ -214,6 +214,13 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `BoundedArray(l, start=None, end=None)` | A self-contained, sliceable/indexable view of matched items — the array analogue of `BoundedString`. |
 | `BoundedObject(obj, ba=None)` | A view into a `dict` for incremental processing of key-value pairs. |
 
+### Value specs
+
+| Name | Description |
+|---|---|
+| `is_a(t)` | A value-level spec: the value itself if `isinstance(v, t)`, else raises `ParseError`. |
+| `keys(name, req, opt={})` | clojure.spec's `s/keys`: validates a fixed, order-independent set of keys directly against a `dict`, raising a `ParseError` (with chained `.cause`) on the first missing/invalid key. |
+
 ### Generic combinators
 
 | Name | Description |
@@ -337,6 +344,47 @@ repl(parse_json)
 --repl` for the interactive prompt) rather than hand-rolling its own
 formatter, and `format_error`/`format_result` are what's actually under
 the hood of every error transcript shown earlier in this README.
+
+## Beyond text: parsing a `dict` into a record
+
+Everything above parses `str`. But "parse, don't validate" applies just
+as much to a `dict` you got from `json.load` or an API payload — you
+want a real `UserRecord`, not a `dict` every caller re-checks — and
+`parsemonad`'s error-chaining (`ParseError`, `.cause`) is just as useful
+there, even though a `dict`'s keys have no sequence for a `Position` to
+walk. This is the same shape as Clojure's
+[`clojure.spec`](https://clojure.org/guides/spec): `s/keys` validates
+(and conforms) a fixed, known set of keys directly against a map,
+order-independent, which is a different job from `s/map-of`'s "process
+an open-ended, homogeneous sequence of entries" (that's what
+`BoundedObject` is for). `is_a`/`keys` are the `s/keys` analogue: value-level
+specs, `Callable[[Any], A]` that raise `ParseError` (with a chained
+`.cause`) instead of returning `ParseResult`, since there's no remaining
+`Position` to hand back.
+
+```python
+from parsemonad import ParseError, is_a, keys
+
+UserRecord = keys("UserRecord",
+    req={"name": is_a(str), "age": is_a(int)},
+    opt={"email": is_a(str)})
+
+UserRecord({"name": "Ada", "age": 36})  # {'name': 'Ada', 'age': 36}
+UserRecord({"age": 36, "name": "Ada"})  # order doesn't matter: same result
+
+UserRecord({"name": "Ada", "age": "thirty-six"})
+# ParseError: UserRecord: bad value for 'age'
+#   caused by: expected int, got 'thirty-six'
+```
+
+Every `ParseError` `keys`/`is_a` raise carries a `(0, 0)` offset — a
+deliberate stand-in for "no position." A `dict` has no source text to
+point a caret at, so `format_error` (which needs a real `str` and real
+offsets) doesn't apply here — only `ParseError.cause` does, walked by
+hand as shown above. That's the actual boundary of what carries over
+from text parsing to structured data: the *shape* of composable,
+chained failure, not the source-position machinery that's specific to
+sequences.
 
 ## Design notes
 

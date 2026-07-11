@@ -1,5 +1,5 @@
 from collections.abc import Generator, Sized
-from typing import Callable, Dict, Generic, List, Optional, TypeVar, Tuple, Union
+from typing import Any, Callable, Dict, Generic, List, Optional, Type, TypeVar, Tuple, Union
 
 __all__ = [
     # core types
@@ -10,6 +10,8 @@ __all__ = [
     # array/sequence primitives
     "matches", "match_one", "match_while", "match_until",
     "BoundedArray", "BoundedObject",
+    # value specs
+    "is_a", "keys",
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "until", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
@@ -452,6 +454,57 @@ class BoundedObject(Generic[K, V]):
     def __iter__(self) -> Generator[K, None, None]:
         for k, v in self.obj.items():
             yield k
+
+################
+# Value Specs  #
+################
+# A dict's keys aren't a sequence -- there's no Position to walk a cursor
+# through, no "next token," nothing to backtrack over -- so the
+# Position-threading combinators above don't apply. What still carries
+# over is ParseError's .cause chain: a spec here is Callable[[Any], A]
+# that raises ParseError (with chained .cause) instead of returning
+# ParseResult, since there's no remaining Position to hand back. This is
+# clojure.spec's s/keys: validate a fixed, known set of keys directly
+# against a dict, order-independent -- a different job from BoundedObject
+# above, which is the s/map-of analogue for an open-ended, homogeneous
+# sequence of entries.
+
+def is_a(t: Type[A]) -> Callable[[Any], A]:
+    """A value-level spec: the value itself, if isinstance(v, t), else a ParseError."""
+    def spec(v: Any) -> A:
+        if not isinstance(v, t):
+            raise ParseError(f"expected {t.__name__}, got {v!r}", (0, 0))
+        return v
+    spec.__name__ = t.__name__
+    return spec
+
+def keys(name: str,
+         req: Dict[str, Callable[[Any], Any]],
+         opt: Dict[str, Callable[[Any], Any]] = {},
+         ) -> Callable[[Any], Dict[str, Any]]:
+    """
+    clojure.spec's s/keys: every key in req must be present in the dict
+    and pass its spec; keys in opt are checked only if present. The
+    (0, 0) offset on every ParseError here is a deliberate stand-in for
+    "no position" -- a dict has no source text for format_error's caret
+    math, so only ParseError.cause is meaningful for a spec failure, not
+    format_error/format_result (both string-only).
+    """
+    def spec(d: Any) -> Dict[str, Any]:
+        if not isinstance(d, dict):
+            raise ParseError(f"{name}: expected a dict, got {d!r}", (0, 0))
+        out = {}
+        for k, value_spec in {**req, **opt}.items():
+            if k not in d:
+                if k in req:
+                    raise ParseError(f"{name}: missing required key {k!r}", (0, 0))
+                continue
+            try:
+                out[k] = value_spec(d[k])
+            except ParseError as e:
+                raise ParseError(f"{name}: bad value for {k!r}", (0, 0), cause=e) from e
+        return out
+    return spec
 
 #######################
 # Generic Combinators #
