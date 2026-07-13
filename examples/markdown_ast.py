@@ -27,18 +27,32 @@ itself).
 Known limitation -- overlapping/competing `*`/`**` runs: `***bold italic
 mix***` (three stars, not nested `**bold *italic***`) does not reliably
 parse as `Bold(Italic(...))`. This isn't a bug to fix so much as a
-boundary of what a top-down, context-free grammar can express: `italic`
+boundary of what parsemonad's combinators can express today: `italic`
 has no way to know it's being called from inside `bold`'s "keep going
 until my closing `**`" loop, so it can greedily consume straight through
 characters that `bold` needed left alone for its own close -- a rule
-only ever sees the rules it's built *from*, never the caller that
-invoked it. Real CommonMark resolves this with a dedicated two-pass
-algorithm (collect every `*`-run on a line onto a flat delimiter stack,
-then match delimiters against each other by a separate set of rules)
-rather than a single recursive-descent pass -- deliberately out of scope
-for this deliberately small example. Non-overlapping cases (an italic
-span fully inside a bold span, or vice versa) work correctly; it's only
-three-or-more adjacent identical delimiters that hit this.
+only ever sees the rules it's built *from*, never any context its
+caller is holding.
+
+Hutton & Meijer's paper (the one `parsemonad` descends from -- see the
+README's Design notes) has a mechanism for exactly this, introduced for
+a harder version of the same problem (Gofer's indentation-sensitive
+offside rule, paper section 8): a *reader* monad threaded alongside the
+parser (`ReaderM`), with `env` to read a piece of caller-supplied
+context and `setenv` to run an inner parser with that context
+temporarily replaced -- e.g. `bold` could `setenv`-scope "the active
+closing delimiter is `**`" down into the `inline_atom`s it calls, and
+`italic` could check that context before deciding to match a `*` at
+all. `parsemonad` has no such reader/context primitive yet -- every
+combinator here only ever receives a `Position`, never caller-supplied
+context -- so this is a real, precedented gap, not solved here. Real
+CommonMark instead resolves it with a dedicated two-pass algorithm
+(collect every `*`-run on a line onto a flat delimiter stack, then
+match delimiters against each other by a separate set of rules), a
+different technique from either option above. Non-overlapping cases
+(an italic span fully inside a bold span, or vice versa) work
+correctly; it's only three-or-more adjacent identical delimiters that
+hit this.
 
 Run this file directly to see a small document parsed into its AST:
 
