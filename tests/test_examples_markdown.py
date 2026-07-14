@@ -130,5 +130,58 @@ def test_inline_stray_delimiters_dont_crash():
     ]
 
 
+def test_inline_bold_stops_at_its_own_close():
+    """
+    A sanity check that bold's content search actually reaches its own
+    closing `**` rather than overrunning past it -- the positive case
+    for the delimiter-overrun problem investigated (and, for this
+    grammar, found already handled by italic_delim's local lookahead
+    rather than needing get_context/with_context -- see the module
+    docstring's "Known limitation" note).
+    """
+    assert parse_inline_text("**bold**") == [Bold([Text("bold")])]
+    assert parse_inline_text("**bold** and more") == [
+        Bold([Text("bold")]), Text(" and more"),
+    ]
+
+
+def test_inline_single_stray_star_inside_bold_is_a_known_bug():
+    """
+    KNOWN BUG, not yet fixed: an unambiguous bold span containing a
+    single stray `*` (not a real italic pair) fails to parse as Bold at
+    all. `**a*b**` should arguably be `Bold([Text("a*b")])` (the stray
+    `*` is just a literal character, since it has no matching partner
+    inside the span), but instead `bold` fails outright -- italic opens
+    on the lone `*`, can never find a legal close of its own (the
+    trailing `**` is correctly refused as italic's close, since it's
+    followed by another `*`), and that failure -- having made real
+    progress -- propagates past bold instead of falling back to
+    treating the `*` as plain text. This documents the actual current
+    output so a future fix changes this test deliberately, not by
+    surprise.
+    """
+    assert parse_inline_text("**a*b**") == [
+        Text("*"), Italic([Text("a")]), Text("b"), Text("*"), Text("*"),
+    ]
+
+
+def test_inline_triple_star_is_the_documented_known_limitation():
+    """
+    KNOWN LIMITATION, documented in the module docstring: three
+    identical adjacent delimiters (`***text***`) do not parse as
+    Bold(Italic(...)) the way real CommonMark renders them
+    (<em><strong>text</strong></em>). This is a distinct, harder
+    "which delimiter wins" precedence question, not the overrun bug --
+    kept as an explicit test of current (wrong) behavior so a future
+    change to the grammar doesn't silently alter it either way without
+    a test noticing.
+    """
+    result = parse_inline_text("***bold italic mix***")
+    assert result != [Bold([Italic([Text("bold italic mix")])])]
+    assert result == [
+        Text("*"), Bold([Text("bold italic mix")]), Text("*"),
+    ]
+
+
 def test_inline_empty_string():
     assert parse_inline_text("") == []
