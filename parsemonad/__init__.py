@@ -16,6 +16,8 @@ __all__ = [
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "until", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
+    # context (reader monad)
+    "get_context", "with_context",
     # diagnostics
     "format_error", "format_result", "repl",
 ]
@@ -909,6 +911,66 @@ def lazy(get_parser: Callable[[], Callable[[Position[BXS]], ParseResult[A, BXS]]
         # Only here do we call the supplier to get the real parser.
         return get_parser()(p)
     return parse_lazy
+
+##################################
+# Context (a reader-monad layer) #
+##################################
+# Every combinator above only ever receives a Position -- how far a
+# parse has gotten -- with no way for an inner parser to know anything
+# about the caller that invoked it. That's fine for context-free
+# grammars, but some real grammars are only ambiguous *because* of that:
+# e.g. one parser (say, a "bold" span looking for a closing "**") calling
+# a more general inner parser (any "inline span") that has no way to
+# know it should leave the outer parser's own closing delimiter alone.
+#
+# Hutton & Meijer solve exactly this class of problem (via Gofer's
+# indentation-sensitive offside rule, section 8 of the paper this
+# library descends from -- see the README's Design notes) with a second,
+# independent monad layered over the parser monad: a *reader*, carrying
+# a piece of state that can be read (`env`) but is only ever changed by
+# an enclosing combinator temporarily rescoping it for one inner parser
+# (`setenv`), never by the parser itself. `get_context`/`with_context`
+# below are that same shape, implemented as a stack live only for the
+# duration of a single top-level parse rather than as a second monad
+# threaded through every combinator's type -- so no existing combinator
+# above had to change shape to gain this.
+_context_stack: List[Any] = []
+
+def get_context(default: Any = None) -> Any:
+    """
+    Returns the innermost context established by an enclosing
+    `with_context`, or `default` if no `with_context` is currently
+    active. This is `env` in Hutton & Meijer's terms: read-only from
+    here -- only `with_context` ever pushes a new value.
+    """
+    if not _context_stack:
+        return default
+    return _context_stack[-1]
+
+def with_context(
+        ctx: Any,
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """
+    Returns a parser that runs `parser` with `ctx` as the innermost
+    context `get_context` will see, for the extent of that one call --
+    this is `setenv` in Hutton & Meijer's terms. Always pops back to the
+    enclosing context afterward, success or failure, so a failed or
+    partial inner parse can never leak its context outward.
+
+    A grammar rule (e.g. `bold`) uses this to scope a piece of
+    information down into the *general* parsers it calls (e.g.
+    `inline_atom`) without those parsers needing to know about `bold`
+    specifically -- `inline_atom` just calls `get_context()` and reacts
+    if something is there, the same rule working whichever caller set it.
+    """
+    def parses_with_context(p: Position[BXS]) -> ParseResult[A, BXS]:
+        _context_stack.append(ctx)
+        try:
+            return parser(p)
+        finally:
+            _context_stack.pop()
+    return parses_with_context
 
 def until(
     terminator: Callable[[Position[BXS]], ParseResult[B, BXS]],
