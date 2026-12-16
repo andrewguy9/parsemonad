@@ -2,20 +2,20 @@
 The JSON parser from json_parser.py, ported so every value remembers
 where it came from.
 
-Same grammar, same whitespace handling, same errors. The difference is
-that each rule's builder is wrapped with `adapt_spanned` instead of
-`adapt`, so it receives the Span of source the rule consumed along with
-the value, and records both in a `Node`. Nothing about *how* the input is
-parsed changes; compare the two files side by side to see the delta.
+Same grammar, same whitespace handling, same errors. Each rule goes
+through `rule(build, parser)`, which is `adapt_spanned` plus the
+whitespace skip: the builder gets the value, and the result is wrapped in
+a `Node` carrying the span the rule consumed. Nothing about *how* the
+input is parsed changes; compare the two files side by side to see the
+delta.
 
 Two decisions worth noticing:
 
-  * `spanned` sits *inside* `tok`, not outside it. `tok` consumes the
-    whitespace after a token, so a Span taken outside it would include
-    that whitespace. For the composite rules (list, object, string) this
-    means the closing delimiter is matched tightly by `literal` and the
-    trailing whitespace is skipped by a `tok` wrapped around the whole
-    rule.
+  * The span is taken *inside* the whitespace skip, so spans are tight.
+    For the composite rules (list, object, string) that means the closing
+    delimiter is matched by a bare `literal`, with `rule` skipping the
+    whitespace after it, while the opening delimiter and the separators
+    skip the whitespace after themselves with `tok`.
 
   * Spans are the parser's only concession to provenance. What to do with
     them -- `strip` back to plain values, `at` to find the Node behind a
@@ -32,7 +32,7 @@ from typing import Callable, Dict, List, Tuple, Union
 
 from parsemonad import (
     ParseResult, Position, Span, adapt, adapt_spanned, chain, either, eof,
-    format_result, label, lazy, literal, many_till, regex, sepby,
+    format_result, label, lazy, literal, many_till, regex, sepby, uncurry,
 )
 
 
@@ -54,38 +54,42 @@ class Object:
 JsonValue = Union[None, bool, float, str, List[Node], Object]
 
 
-def token(skip: Callable, parser: Callable) -> Callable:
-    """Runs `parser`, then discards whatever `skip` matches afterward."""
-    return adapt(lambda pair: pair[0], chain(parser, skip))
-
-
 ws = regex(re.compile(r"\s*"))
 
 
 def tok(parser: Callable) -> Callable:
-    return token(ws, parser)
+    """Runs `parser`, then skips the whitespace after it."""
+    return adapt(lambda pair: pair[0], chain(parser, ws))
 
 
-def node(build: Callable) -> Callable:
-    """A builder for adapt_spanned: `build` makes the value, Node adds the span."""
-    return lambda value, span: Node(build(value), span)
+def rule(build: Callable, parser: Callable, name: str = None) -> Callable:
+    """
+    One grammar rule: `parser`, then trailing whitespace, with `build`
+    applied to the value and the result wrapped in a Node carrying the
+    span `parser` consumed. The whitespace skip is outside the span, so
+    spans are tight. `name` adds a `label` frame to errors.
+    """
+    spanned_rule = adapt_spanned(lambda value, span: Node(build(value), span), parser)
+    return tok(label(name, spanned_rule) if name else spanned_rule)
 
 
-json_null = tok(adapt_spanned(node(lambda _: None), literal("null")))
-json_true = tok(adapt_spanned(node(lambda _: True), literal("true")))
-json_false = tok(adapt_spanned(node(lambda _: False), literal("false")))
+json_null = rule(lambda _: None, literal("null"))
+json_true = rule(lambda _: True, literal("true"))
+json_false = rule(lambda _: False, literal("false"))
 json_boolean = either(json_true, json_false)
 
-json_number = tok(adapt_spanned(
-    node(lambda s: float(s.slice())),
+json_number = rule(
+    lambda s: float(s.slice()),
     regex(re.compile(r'-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?')),
-))
+)
 
+# A string's span includes its quotes: that is what the rule consumed.
 json_string_body = regex(re.compile(r'(?:[^"\\]+|\\.)*'))  # TODO: handle JSON string escapes.
-# The span of a string includes its quotes: that is what the rule consumed.
-json_string = tok(label("string", adapt_spanned(
-    node(lambda t: "".join(chunk.slice() for chunk in t[1][0].slice())),
-    chain(literal('"'), many_till(json_string_body, literal('"'))))))
+json_string = rule(
+    uncurry(lambda _open, body: "".join(chunk.slice() for chunk in body[0].slice())),
+    chain(literal('"'), many_till(json_string_body, literal('"'))),
+    name="string",
+)
 
 
 def make_json_value() -> Callable[[Position[str]], ParseResult[Node, str]]:
@@ -94,14 +98,22 @@ def make_json_value() -> Callable[[Position[str]], ParseResult[Node, str]]:
     ))
 json_value = lazy(make_json_value)
 
-json_list = tok(label("list", adapt_spanned(
-    node(lambda t: t[1].slice()),
-    chain(tok(literal("[")), sepby(json_value, tok(literal(","))), literal("]")))))
+# Hutton & Meijer's `bracket open (p sepby sep) close`. The opening bracket
+# and the commas skip the whitespace after them with tok(); the closing
+# bracket is matched tightly, and `rule` skips the whitespace after it.
+json_list = rule(
+    uncurry(lambda _open, items, _close: items.slice()),
+    chain(tok(literal("[")), sepby(json_value, tok(literal(","))), literal("]")),
+    name="list",
+)
 
-json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, tok(literal(":")), json_value))
-json_object = tok(label("object", adapt_spanned(
-    node(lambda t: Object(t[1].slice())),
-    chain(tok(literal("{")), sepby(json_object_kv, tok(literal(","))), literal("}")))))
+json_member = adapt(uncurry(lambda key, _colon, value: (key, value)),
+                    chain(json_string, tok(literal(":")), json_value))
+json_object = rule(
+    uncurry(lambda _open, members, _close: Object(members.slice())),
+    chain(tok(literal("{")), sepby(json_member, tok(literal(","))), literal("}")),
+    name="object",
+)
 
 parse_json = label("JSON", adapt(lambda parts: parts[1], chain(ws, json_value, eof)))
 
