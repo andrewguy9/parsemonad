@@ -16,8 +16,8 @@ does not address -- see test_triple_run_is_a_separate_unsolved_problem.
 import pytest
 
 from parsemonad import (
-    ParseError, ParseResult, adapt, between, either, get_context, lazy,
-    literal, regex, start_of, until, with_context, zero_or_more,
+    ParseError, ParseResult, adapt, chain, either, get_context, lazy,
+    literal, many_till, regex, start_of, with_context, zero_or_more,
 )
 import re
 
@@ -66,12 +66,12 @@ def make_atom():
 atom = lazy(make_atom)
 
 weak = adapt(
-    lambda ba: Weak(ba.slice()),
-    between(weak_delim_here, until(weak_delim_here, atom), weak_delim_here),
+    lambda t: Weak(t[1][0].slice()),
+    chain(weak_delim_here, many_till(atom, weak_delim_here)),
 )
 
-strong_content = with_context(STRONG_ACTIVE, until(strong_delim, atom))
-strong = adapt(lambda ba: Strong(ba.slice()), between(strong_delim, strong_content, strong_delim))
+strong_content = with_context(STRONG_ACTIVE, many_till(atom, strong_delim))
+strong = adapt(lambda t: Strong(t[1][0].slice()), chain(strong_delim, strong_content))
 
 parse_all = adapt(lambda ba: ba.slice(), zero_or_more(atom))
 
@@ -104,8 +104,8 @@ def test_bare_overrun_without_context_is_the_bug_being_fixed():
     against the unguarded weak_delim (not weak_delim_here) directly.
     """
     unguarded_weak = adapt(
-        lambda ba: Weak(ba.slice()),
-        between(weak_delim, until(weak_delim, atom), weak_delim),
+        lambda t: Weak(t[1][0].slice()),
+        chain(weak_delim, many_till(atom, weak_delim)),
     )
     unguarded_atom = either(strong, unguarded_weak, plain, stray)
     result = unguarded_atom(start_of("xabcxx"))

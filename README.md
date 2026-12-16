@@ -95,8 +95,8 @@ point, not threaded by hand through every wrapper.
 import re
 from typing import Callable, Dict, List, Union
 from parsemonad import (
-    BoundedString, ParseResult, Position, adapt, between, either, eof, label,
-    lazy, literal, chain, offset_to_location, regex, start_of, until,
+    BoundedString, ParseResult, Position, adapt, chain, either, eof, label,
+    lazy, literal, many_till, offset_to_location, regex, sepby, start_of,
 )
 
 json_null = adapt(lambda _: None, literal("null"))
@@ -106,14 +106,10 @@ json_boolean = either(json_true, json_false)
 
 json_number = adapt(lambda s: float(s.slice()), regex(re.compile(r'-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?')))
 
-json_string_open = literal('"')
 json_string_body = regex(re.compile(r'(?:[^"\\]+|\\.)*'))
-json_string_close = literal('"')
-json_string = label("string", between(
-    json_string_open,
-    adapt(lambda ba: "".join(chunk.slice() for chunk in ba.slice()),
-          until(json_string_close, json_string_body)),
-    json_string_close))
+json_string = label("string", adapt(
+    lambda t: "".join(chunk.slice() for chunk in t[1][0].slice()),
+    chain(literal('"'), many_till(json_string_body, literal('"')))))
 
 # Explicit forward declaration for recursive types.
 JsonValue = Union[None, bool, float, str, List['JsonValue'], Dict[str, 'JsonValue']]
@@ -123,13 +119,12 @@ def make_json_value() -> Callable[[Position[str]], ParseResult[JsonValue, str]]:
     ))
 json_value = lazy(make_json_value)
 
-json_list_elems = until(literal("]"), json_value, literal(","))
-json_list = label("list", adapt(lambda ba: ba.slice(),
-                  between(literal("["), json_list_elems, literal("]"))))
+json_list = label("list", adapt(lambda t: t[1].slice(),
+                  chain(literal("["), sepby(json_value, literal(",")), literal("]"))))
 
 json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, literal(":"), json_value))
-json_object_elems = adapt(lambda kvs: dict(kvs.slice()), until(literal("}"), json_object_kv, literal(",")))
-json_object = label("object", between(literal("{"), json_object_elems, literal("}")))
+json_object = label("object", adapt(lambda t: dict(t[1].slice()),
+                    chain(literal("{"), sepby(json_object_kv, literal(",")), literal("}"))))
 
 parse_json = label("JSON", adapt(lambda parts: parts[0], chain(json_value, eof)))
 ```
@@ -230,8 +225,8 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `zero_or_more(parser)` | Repeats `parser` zero or more times; a failure with real progress propagates instead of ending the loop. |
 | `one_or_more(parser)` | Like `zero_or_more`, but fails if zero matches occur. |
 | `optional(parser, bottom)` | `parser`, or `bottom()` if it fails without progress. A failure with progress still propagates. |
-| `until(terminator, element_parser, separator_parser=None)` | Repeatedly parses `element_parser` (optionally separated by `separator_parser`) until `terminator` matches (peeked, not consumed). |
-| `sepby1(element_parser, separator_parser)` | One or more `element_parser`s separated by `separator_parser`, with no terminator to check for — stops cleanly on the first no-progress failure. Prefer `until` when there's a specific terminator token to look for. |
+| `many_till(element_parser, end_parser)` | Zero or more `element_parser`s up to and including `end_parser`, checked first at every position; gives `(elements, end_value)`. Parsec's `manyTill`. |
+| `sepby1(element_parser, separator_parser)` | One or more `element_parser`s separated by `separator_parser`; separators are discarded. Ends quietly where a separator-then-element step fails without consuming input, and propagates where it fails after consuming. Hutton & Meijer's `sepby1`. For a bracketed list write `chain(open, sepby(p, sep), close)`. |
 | `sepby(element_parser, separator_parser)` | Like `sepby1`, but succeeds with an empty result instead of failing when nothing matches. |
 | `between(open_parser, inside_parser, close_parser)` | Parses `inside_parser` bracketed by `open_parser`/`close_parser`, keeping only the inside value. |
 | `chainl1(p, op)` | One or more `p`s separated by `op`, folded left-associatively using the combining function each `op` match returns. |
@@ -386,6 +381,52 @@ from text parsing to structured data: the *shape* of composable,
 chained failure, not the source-position machinery that's specific to
 sequences.
 
+## Deprecated combinators
+
+### `until`
+
+`until(terminator, element_parser, separator_parser=None)` is deprecated
+and warns when constructed. It still behaves as it did, and will be
+removed in a later release. Don't use it in new grammars, for four
+reasons:
+
+1. **It was two combinators in one.** "Elements up to a closer" (a string
+   body, the inside of `**bold**`) and "a separated list inside brackets"
+   are different shapes, and the literature keeps them apart: Parsec's
+   `manyTill p end` for the first, Hutton & Meijer's
+   `bracket open (p \`sepby\` sep) close` for the second.
+2. **It named the terminator without consuming it**, so every caller had
+   to name it a second time in the `between` that did consume it:
+   `between(open, until(close, p, sep), close)`.
+3. **It discarded the separators and the terminator.** A grammar that
+   wants to keep them (to build a lossless tree, or to report where a
+   comma was) could not.
+4. **It decided commitment by a flag, not by position.** Everything else
+   in the library judges a failed attempt by `made_progress`: did it
+   consume input. `until`, and the first versions of `sepby1`,
+   `chainl1` and `chainr1`, instead committed on "the separator
+   succeeded", which for a zero-width separator meant committing to
+   nothing and then failing on the element after it. Those three are now
+   the paper's compositions over `chain` and `zero_or_more` and judge by
+   position; see the design notes.
+
+Each use has a direct replacement, and the replacements report the same
+error positions (the message differs: where `until` said what element it
+expected, the closer now says what closer it expected):
+
+```python
+# a run of elements up to a closer: the closer is consumed and returned
+between(literal('"'), until(literal('"'), chunk), literal('"'))
+chain(literal('"'), many_till(chunk, literal('"')))          # -> ('"', (chunks, '"'))
+
+# a separated list inside brackets
+between(literal("["), until(literal("]"), item, literal(",")), literal("]"))
+chain(literal("["), sepby(item, literal(",")), literal("]"))  # -> ("[", items, "]")
+
+# the same list, keeping the separators
+chain(literal("["), optional(chain(item, zero_or_more(chain(literal(","), item))), lambda: None), literal("]"))
+```
+
 ## Design notes
 
 `parsemonad` grew out of a concrete bug: a parser combinator that decides
@@ -404,22 +445,34 @@ migrations shaped the current design:
    with `made_progress(start, err)`, computed fresh at each decision
    point from two positions that are always available anyway.
 
-`chainl1`/`chainr1`/`sepby1`/`sepby` (added later) come from Hutton &
-Meijer's ["Monadic Parser
+`chainl1`/`chainr1`/`sepby1`/`sepby` come from Hutton & Meijer's
+["Monadic Parser
 Combinators"](https://www.cs.nott.ac.uk/~pszgmh/monparsing.pdf) (1996) —
 the paper this whole approach descends from — ported onto `Position`/
-`made_progress` instead of the paper's list-of-results/`backtrackable`
-model. Porting them surfaced a real bug worth noting: the first
-implementation gated "did the operand/element after a matched operator/
-separator fail" on `made_progress` computed from *before* the operator
-was tried, which only worked by accident because every operator in the
-first round of tests happened to consume input. A zero-width operator
-(matches without consuming anything) exposed that the check was wrong —
-once the operator has matched, what follows is mandatory and must always
-propagate on failure, not something to re-evaluate for "did *this*
-attempt make progress." Fixed the same way `chain` already handles it:
-unconditional propagation once an earlier step in the same sequence has
-succeeded.
+`made_progress` instead of the paper's list-of-results model. They are
+written as the paper writes them, as compositions over `chain` and
+`zero_or_more` (`sepby1 p sep = do {x <- p; xs <- many (do {sep; p});
+return (x:xs)}`), so that the one rule about commitment lives in one
+place: a step that fails without consuming input is an ordinary end of
+the sequence, and a step that fails after consuming input propagates.
+
+That rule took three versions to get right, and the history is worth
+recording. The first port gated "the element after a matched separator
+failed" on `made_progress` measured from *before* the separator, which
+only worked because every separator in the first tests consumed input.
+A zero-width separator exposed it, and the fix at the time was to make
+the element after any matched separator mandatory, judged by a flag
+("the separator succeeded") rather than by position. That fix had a
+consequence nobody checked: a zero-width separator always succeeds, so
+the element after it was always mandatory, so `sepby1(p, literal(""))`
+could not succeed on any input at all, and neither could `chainl1` with
+a zero-width operator. The paper's semantics give the right answer:
+`sepby1 p (return ()) == many1 p`. A separator that consumed nothing has
+committed to nothing, and the element "after" it failing just means the
+sequence is over. The compositions above make that fall out of `chain`
+and `zero_or_more` without a special case, which is the same argument
+the first design note makes for `made_progress` over a `backtrackable`
+flag. `until`, which was built the flag way, is deprecated (see above).
 
 ## License
 

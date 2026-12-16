@@ -64,8 +64,8 @@ from typing import Callable, List, Union
 
 from parsemonad import (
     ParseError, ParseResult, adapt, between, chain, either, eof, label,
-    lazy, literal, matches, one_or_more, optional, regex, start_of,
-    until, zero_or_more,
+    lazy, literal, many_till, matches, one_or_more, optional, regex,
+    start_of, zero_or_more,
 )
 
 #######################
@@ -100,8 +100,8 @@ Inline = Union[Text, Bold, Italic, Code, Link]
 ##########################
 # inline_atom = code | bold | italic | link | plain_text
 # Each of bold/italic/link parses more inline_atoms as its contents
-# (via `until`, peeking at its own closing delimiter without consuming
-# it), which is what allows `**bold with *italic* inside**` to nest.
+# (via `many_till`, which checks for its own closing delimiter before
+# each atom), which is what allows `**bold with *italic* inside**` to nest.
 
 code_span = label("code span", adapt(
     lambda ba: Code(ba.slice()),
@@ -114,8 +114,8 @@ def make_inline_atom() -> Callable:
 inline_atom = lazy(make_inline_atom)
 
 bold = label("bold span", adapt(
-    lambda ba: Bold(ba.slice()),
-    between(literal("**"), until(literal("**"), inline_atom), literal("**")),
+    lambda t: Bold(t[1][0].slice()),
+    chain(literal("**"), many_till(inline_atom, literal("**"))),
 ))
 
 # A single `*` that is NOT immediately followed by another `*` -- so an
@@ -127,14 +127,15 @@ bold = label("bold span", adapt(
 italic_delim = regex(re.compile(r"\*(?!\*)"))
 
 italic = label("italic span", adapt(
-    lambda ba: Italic(ba.slice()),
-    between(italic_delim, until(italic_delim, inline_atom), italic_delim),
+    lambda t: Italic(t[1][0].slice()),
+    chain(italic_delim, many_till(inline_atom, italic_delim)),
 ))
 
 link = label("link", adapt(
-    lambda parts: Link(parts[0].slice(), parts[1].slice()),
+    lambda parts: Link(parts[1][0].slice(), parts[2].slice()),
     chain(
-        between(literal("["), until(literal("]"), inline_atom), literal("]")),
+        literal("["),
+        many_till(inline_atom, literal("]")),
         between(literal("("), regex(re.compile(r"[^)]+")), literal(")")),
     ),
 ))
@@ -143,7 +144,7 @@ link = label("link", adapt(
 # `]`), so every other inline_atom alternative gets first refusal at each
 # position -- plain_text is deliberately last in `either`, and must not
 # accidentally swallow a character one of the others would otherwise start
-# on. `]` is included so a `link`'s `until(literal("]"), inline_atom)` can
+# on. `]` is included so a `link`'s `many_till(inline_atom, literal("]"))` can
 # actually see its own closing bracket as a terminator, rather than
 # plain_text greedily consuming straight through it.
 plain_text = adapt(lambda s: Text(s.slice()), regex(re.compile(r"[^*`\[\]]+")))
