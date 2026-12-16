@@ -18,6 +18,8 @@ __all__ = [
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
     # context (reader monad)
     "get_context", "with_context",
+    # spans
+    "Span", "spanned", "adapt_spanned",
     # diagnostics
     "format_error", "format_result", "repl",
 ]
@@ -68,6 +70,15 @@ def uncurry(f):
 # combinators to know how to compute one. Combinators only ever compare or
 # pass through this pair of ints, never inspect XS itself.
 Offset = Tuple[int, int]
+
+# The absolute [start, end) range of the backing sequence that one parser
+# call consumed: `start` is the Position it began at, `end` the Position it
+# returned. Structurally the same pair of ints as Offset, but a different
+# thing -- Offset is "from here to the end of the input" and is only used
+# to report where an error happened; a Span is a genuine extent of input,
+# and it is what `spanned` attaches to a parser's value. A parser that
+# consumed nothing has a Span of (i, i).
+Span = Tuple[int, int]
 
 class ParseError(Exception):
     """
@@ -963,6 +974,60 @@ def with_context(
         finally:
             _context_stack.pop()
     return parses_with_context
+
+#########
+# Spans #
+#########
+# Every Position knows exactly where it is in its Store, so the extent of
+# input any parser consumed is always available: it is the Position the
+# parser was handed and the Position it returned. `adapt` has both and
+# hands over neither -- a builder only ever sees the value. These two
+# wrappers give the builder that extent too, so a node can record where
+# it came from without the builder doing any arithmetic of its own
+# (match.span() offsets, folds over child spans, and so on), and uniformly
+# over every combinator rather than only the string primitives.
+#
+# Like `with_context`, this is an observing wrapper: no existing combinator
+# changes shape, and the Position threading is untouched. Everything built
+# on top of a Span -- mapping it back through a joined or rewritten string,
+# turning an edit to a node into a patch on the source -- is deliberately
+# left to the caller: parsemonad's job ends at producing values that know
+# their position (see the note on Position).
+
+def spanned(
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        ) -> Callable[[Position[BXS]], ParseResult[Tuple[A, Span], BXS]]:
+    """
+    Returns a parser that pairs `parser`'s value with the Span of input it
+    consumed: `(value, (start, end))`, where `start` is the index `parser`
+    was called at and `end` the index of the Position it returned. On
+    failure, `parser`'s result is returned unchanged.
+
+    The Span is in the coordinates of the Store the parse is running
+    over. It covers everything the wrapped parser consumed, so if `parser`
+    skips trailing whitespace (e.g. a `token`-style wrapper), the Span
+    includes that whitespace; put `spanned` inside such a wrapper for the
+    tight span.
+    """
+    def parses_spanned(p: Position[BXS]) -> ParseResult[Tuple[A, Span], BXS]:
+        result = parser(p)
+        if result.is_error():
+            return result
+        value, remaining = result.get_value()
+        return ParseResult((value, (p.index, remaining.index)), remaining)
+    return parses_spanned
+
+def adapt_spanned(
+        bld: Callable[[A, Span], B],
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        ) -> Callable[[Position[BXS]], ParseResult[B, BXS]]:
+    """
+    `adapt`, with the builder also given the Span the parser consumed:
+    `bld(value, (start, end))`. Equivalent to
+    `adapt(uncurry(bld), spanned(parser))`, which it saves writing at
+    every rule of a grammar whose nodes all record where they came from.
+    """
+    return adapt(uncurry(bld), spanned(parser))
 
 def until(
     terminator: Callable[[Position[BXS]], ParseResult[B, BXS]],
