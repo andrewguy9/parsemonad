@@ -236,10 +236,6 @@ class BoundedString:
         return self.s.startswith(prefix, self.start, self.end)
     def __repr__(self) -> str:
         return f"BoundedStr {self.start}:{self.end} '{self.slice()[0:10]}...'"
-    def __add__(self, other: 'BoundedString') -> 'BoundedString':
-        a = self.slice()
-        b = other.slice()
-        return BoundedString(a + b)
     def __str__(self) -> str:
         return self.slice()
 
@@ -346,10 +342,6 @@ class BoundedArray(Generic[T]):
         return left, right
     def __repr__(self) -> str:
         return f"[{self.start}:{self.end}]({str(self.slice())})"
-    def __add__(self, other: 'BoundedArray[T]') -> 'BoundedArray[T]':
-        a = self.slice()
-        b = other.slice()
-        return BoundedArray(a + b)
     def __str__(self) -> str:
         return str(self.slice())
     def __getitem__(self, index):
