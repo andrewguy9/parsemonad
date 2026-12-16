@@ -144,7 +144,7 @@ is *defined*, only by the time it's first *called*.
 
 ```python
 result = parse_json(start_of('{"a":1,"b":[1,2,3]}'))
-value, _ = result.get_value()
+value, _ = result.force()
 print(value)  # {'a': 1.0, 'b': [1.0, 2.0, 3.0]}
 
 result = parse_json(start_of("[1,2,]"))
@@ -184,7 +184,7 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `Position(store, index)` | A cursor into a `Store` — `(store, index)`, comparable when two positions share a store. |
 | `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
 | `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
-| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_value()` / `.get_error()`. |
+| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.force()` / `.get_error()`. |
 | `made_progress(start, err)` | True if `err` reflects real progress past `start` — the position comparison `either`/`zero_or_more`/`optional` use to decide whether to swallow a failure or propagate it. |
 | `offset_of(position)` | The absolute `(start, end)` offset for a `Position`. |
 | `offset_to_location(bounded_string, index)` | Converts an absolute index into a 1-indexed `(line, column)` pair, for presenting an error to a person. |
@@ -258,7 +258,7 @@ addop = either(
 )
 expr = chainl1(nat, addop)
 
-expr(start_of("1-2-3")).get_value()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
+expr(start_of("1-2-3")).force()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
 ```
 
 An operator matching but its required operand failing — `"1+2+x"` — is a
@@ -288,7 +288,7 @@ def token(skip, parser):
 ws = regex(re.compile(r"\s*"))
 number = token(ws, regex(re.compile(r"\d+")))  # skips trailing whitespace
 
-number(start_of("42   rest")).get_value()  # (BoundedString("42"), Position at index 5)
+number(start_of("42   rest")).force()  # (BoundedString("42"), Position at index 5)
 ```
 
 `skip` is just another parser — pass a whitespace/comment parser for a

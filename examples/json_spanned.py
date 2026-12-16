@@ -161,7 +161,7 @@ def walk(n: Node):
 if __name__ == "__main__":
     from parsemonad import start_of
     source = '{\n  "a": 1,\n  "b": [1, 2, 3],\n  "c": {"d": null}\n}'
-    root, _ = parse_json(start_of(source)).get_value()
+    root, _ = parse_json(start_of(source)).force()
     for n in walk(root):
         lo, hi = n.span
         print(f"{lo:3}:{hi:<3} {source[lo:hi]!r}")

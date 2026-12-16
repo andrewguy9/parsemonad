@@ -26,7 +26,7 @@ from parsemonad import (
 
 
 def run(parser, data):
-    return parser(start_of(data)).get_value()
+    return parser(start_of(data)).force()
 
 
 def test_literal_span_is_what_it_consumed():
@@ -172,7 +172,7 @@ def test_adapt_spanned_equals_adapt_uncurry_spanned():
     a = adapt_spanned(build, literal("ab"))
     b = adapt(uncurry(build), spanned(literal("ab")))
     for data in ["ab", "abc"]:
-        assert a(start_of(data)).get_value()[0] == b(start_of(data)).get_value()[0]
+        assert a(start_of(data)).force()[0] == b(start_of(data)).force()[0]
 
 
 def test_adapt_spanned_passes_failure_through():

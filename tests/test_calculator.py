@@ -15,7 +15,7 @@ from parsemonad import start_of
 
 def _fails(s: str):
     result = parse_calc(start_of(s))
-    assert result.is_error(), result.get_value() if result.is_success() else None
+    assert result.is_error(), result.force() if result.is_success() else None
 
 
 def test_basic_arithmetic():
@@ -71,7 +71,7 @@ def test_parses_into_a_callable_thunk():
     """parse_calc's value is the thunk itself -- calling it is a separate step from parsing."""
     result = parse_calc(start_of("2 + 3"))
     assert result.is_success()
-    thunk, remaining = result.get_value()
+    thunk, remaining = result.force()
     assert callable(thunk)
     assert remaining.remaining_len() == 0
     assert thunk() == 5.0

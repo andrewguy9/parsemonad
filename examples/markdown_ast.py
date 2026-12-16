@@ -161,7 +161,7 @@ parse_inline = adapt(lambda ba: ba.slice(), zero_or_more(inline_atom))
 def parse_inline_text(s: str) -> List[Inline]:
     """Runs the inline grammar over one block's raw text (a header's or paragraph's content)."""
     result = parse_inline(start_of(s))
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert remaining.remaining_len() == 0, f"inline grammar left unparsed text: {s[remaining.index:]!r}"
     return value
 
@@ -316,7 +316,7 @@ def parse_markdown(source: str) -> List[Block]:
     """Splits `source` into lines and runs the block grammar over Position[List[str]]."""
     lines = source.split("\n")
     result = parse_document(start_of(lines))
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert remaining.remaining_len() == 0, f"block grammar left unparsed lines: {lines[remaining.index:]!r}"
     return value
 

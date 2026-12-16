@@ -16,7 +16,7 @@ from parsemonad import start_of
 def _parse(s: str):
     result = sp.parse_json(start_of(s))
     assert result.is_success(), result.get_error() if result.is_error() else None
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert remaining.remaining_len() == 0, remaining
     return value
 
@@ -43,7 +43,7 @@ DOCS = [
 
 def test_strip_agrees_with_the_original_parser():
     for doc in DOCS:
-        assert sp.strip(_parse(doc)) == plain.parse_json(start_of(doc)).get_value()[0], doc
+        assert sp.strip(_parse(doc)) == plain.parse_json(start_of(doc)).force()[0], doc
 
 
 def test_errors_agree_with_the_original_parser():
@@ -98,7 +98,7 @@ def test_every_span_slices_to_text_the_plain_parser_accepts():
         root = _parse(doc)
         for n in sp.walk(root):
             text = _text(doc, n)
-            assert plain.parse_json(start_of(text)).get_value()[0] == sp.strip(n), (doc, text)
+            assert plain.parse_json(start_of(text)).force()[0] == sp.strip(n), (doc, text)
 
 
 def test_spans_are_nested_and_in_source_order():

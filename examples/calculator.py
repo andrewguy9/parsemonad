@@ -131,7 +131,7 @@ parse_calc = adapt(lambda parts: parts[1], chain(ws, expr, eof))
 def evaluate(source: str) -> float:
     """Parses `source` and immediately calls the resulting thunk -- there's no intermediate AST to inspect."""
     result = parse_calc(start_of(source))
-    thunk, _ = result.get_value()
+    thunk, _ = result.force()
     return thunk()
 
 

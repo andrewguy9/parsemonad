@@ -15,14 +15,14 @@ from parsemonad import start_of
 def _parse(s: str):
     result = parse_json(start_of(s))
     assert result.is_success(), result.get_error() if result.is_error() else None
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert remaining.remaining_len() == 0, remaining
     return value
 
 
 def _fails(s: str):
     result = parse_json(start_of(s))
-    assert result.is_error(), result.get_value() if result.is_success() else None
+    assert result.is_error(), result.force() if result.is_success() else None
 
 
 def test_compact_json_still_works():

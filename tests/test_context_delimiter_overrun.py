@@ -78,7 +78,7 @@ parse_all = adapt(lambda ba: ba.slice(), zero_or_more(atom))
 
 def parse(s: str):
     result = parse_all(start_of(s))
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert remaining.remaining_len() == 0, f"left over: {s[remaining.index:]!r}"
     return value
 
@@ -110,7 +110,7 @@ def test_bare_overrun_without_context_is_the_bug_being_fixed():
     unguarded_atom = either(strong, unguarded_weak, plain, stray)
     result = unguarded_atom(start_of("xabcxx"))
     assert result.is_success()
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert value == Weak([Text("abc")])
     assert remaining.index == 5  # overran into what should be strong's own 'xx'
 

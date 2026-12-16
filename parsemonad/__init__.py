@@ -1,6 +1,6 @@
 import warnings
 from collections.abc import Generator, Sized
-from typing import Any, Callable, Dict, Generic, List, Optional, Type, TypeVar, Tuple, Union
+from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Type, TypeVar, Tuple, Union
 
 __all__ = [
     # core types
@@ -16,6 +16,8 @@ __all__ = [
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "many_till", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
+    # deferred building
+    "Node", "force", "children", "walk",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
     # context (reader monad)
     "get_context", "with_context",
@@ -140,9 +142,14 @@ class ParseResult(Generic[A, XS]):
             return self.v  # type: ignore
         raise ValueError("Not an error")
     def get_value(self) -> Tuple[A, 'Position[XS]']:
+        """The raw value and the remaining Position. The raw value of a parse that used `adapt` is a tree of Nodes: see `force`."""
         if self.is_success():
             return self.v, self.remaining  # type: ignore
         raise ValueError("Not a success")
+    def force(self) -> Tuple[Any, 'Position[XS]']:
+        """The built value and the remaining Position: `get_value` with every deferred build performed."""
+        v, remaining = self.get_value()
+        return force(v), remaining
     def __repr__(self) -> str:
         if self.is_success():
             return f"ParseSuccess:{self.v})"
@@ -849,24 +856,118 @@ def optional(
         return ParseResult(bottom(), p)
     return parse_optional
 
-# TODO adapt adapts the value part only, not the ParseResult parts. Make another version that adapts the whole ParseResult?
+#####################
+# Deferred building #
+#####################
+# `adapt` does not call its builder. It returns a Node: the builder, the
+# value the wrapped parser produced, and the Span of input the rule
+# consumed. Since `chain` returns tuples of its parts' values and the
+# repetition combinators return arrays of them, the raw result of a parse
+# is a tree of Nodes down to the BoundedString leaves, which are views
+# onto the input: a concrete syntax tree mirroring the grammar, with a
+# position at every rule and nothing discarded. `force` is the fold that
+# performs the builds, children first, giving the value the grammar's
+# builders describe. Until then the tree is there to be looked at.
+
+class Node(Generic[A]):
+    """
+    A build that has not happened yet. `bld` is the builder `adapt` was
+    given, `value` is what the wrapped parser produced (it may contain
+    Nodes from inner adapts), `span` is the [start, end) range of the Store
+    the rule consumed, and `name` is the name of the `label` directly
+    around this rule, if any. `force(node)` performs the build and caches
+    it; `node.span` and the structure under `node.value` are available
+    without building anything.
+    """
+    __slots__ = ("bld", "value", "span", "name", "_built")
+    _UNBUILT = object()
+
+    def __init__(self, bld: Callable[[Any], A], value: Any, span: Span, name: Optional[str] = None):
+        self.bld = bld
+        self.value = value
+        self.span = span
+        self.name = name
+        self._built = Node._UNBUILT
+
+    def force(self) -> A:
+        return force(self)
+
+    def __repr__(self) -> str:
+        tag = self.name or getattr(self.bld, "__name__", "adapt")
+        return f"Node({tag!s} {self.span[0]}:{self.span[1]})"
+
+
+def _identity(v):
+    return v
+
+
+def force(x: Any) -> Any:
+    """
+    Performs every deferred build in `x`: a Node becomes its builder
+    applied to its forced value (cached on the Node); the tuples, lists,
+    arrays and dicts the combinators produce are rebuilt around their
+    forced contents; anything else is returned as is. A value containing
+    no Nodes is returned unchanged, same object.
+    """
+    if isinstance(x, Node):
+        if x._built is Node._UNBUILT:
+            x._built = x.bld(force(x.value))
+        return x._built
+    if isinstance(x, tuple):
+        forced = tuple(force(v) for v in x)
+        return x if all(a is b for a, b in zip(forced, x)) else forced
+    if isinstance(x, list):
+        forced = [force(v) for v in x]
+        return x if all(a is b for a, b in zip(forced, x)) else forced
+    if isinstance(x, BoundedArray):
+        forced = [force(v) for v in x.l]
+        return x if all(a is b for a, b in zip(forced, x.l)) else BoundedArray(forced, x.start, x.end)
+    if isinstance(x, dict):
+        forced = {k: force(v) for k, v in x.items()}
+        return x if all(forced[k] is v for k, v in x.items()) else forced
+    return x
+
+
+def _nodes_in(x: Any) -> List[Node]:
+    if isinstance(x, Node):
+        return [x]
+    if isinstance(x, (tuple, list)):
+        return [n for v in x for n in _nodes_in(v)]
+    if isinstance(x, BoundedArray):
+        return _nodes_in(x.slice())
+    if isinstance(x, dict):
+        return _nodes_in(list(x.values()))
+    return []
+
+
+def children(node: Node) -> List[Node]:
+    """The Nodes directly under `node`, looking through the tuples and arrays between them, in source order."""
+    return _nodes_in(node.value)
+
+
+def walk(node: Node) -> Iterator[Node]:
+    """`node` and every Node below it, depth first, in source order."""
+    yield node
+    for child in children(node):
+        yield from walk(child)
+
+
 def adapt(
         bld: Callable[[A], B],
         parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
-        ) -> Callable[[Position[BXS]], ParseResult[B, BXS]]:
+        ) -> Callable[[Position[BXS]], ParseResult['Node[B]', BXS]]:
     """
     Returns a parser that wraps an input consuming-parser.
     If the input parser fails, return its error.
-    If the input parser succeeds applies `bld` to its output and
-    returns the result along with the remaining input.
+    If the input parser succeeds, returns a Node that will apply `bld` to
+    its output when forced (see `force`), along with the remaining input.
     """
-    def parses_adapt(p: Position[BXS]) -> ParseResult[B, BXS]:
+    def parses_adapt(p: Position[BXS]) -> ParseResult['Node[B]', BXS]:
         result = parser(p)
         if result.is_error():
             return ParseResult(result.get_error(), p)
         value, remaining = result.get_value()
-        built = bld(value)
-        return ParseResult(built, remaining)
+        return ParseResult(Node(bld, value, (p.index, remaining.index)), remaining)
     return parses_adapt
 
 def label(
@@ -908,7 +1009,11 @@ def label(
             cause = None if child.generic else child
             wrapped = ParseError(f"Failed to parse {name}", offset_of(p), cause=cause)
             return ParseResult(wrapped, p)
-        return result
+        value, remaining = result.get_value()
+        if isinstance(value, Node) and value.name is None:
+            value.name = name
+            return result
+        return ParseResult(Node(_identity, value, (p.index, remaining.index), name=name), remaining)
     return parses_label
 
 def lazy(get_parser: Callable[[], Callable[[Position[BXS]], ParseResult[A, BXS]]]
@@ -1242,26 +1347,12 @@ def chainl1(
     `chainl1(p, op)` with an `op` that always matches without consuming is
     just `one_or_more(p)` folded.
     """
-    step = chain(op, p)
-    def parses_chainl1(pos: Position[BXS]) -> ParseResult[A, BXS]:
-        first_result = p(pos)
-        if first_result.is_error():
-            return ParseResult(first_result.get_error(), pos)
-        acc, current = first_result.get_value()
-        while True:
-            result = step(current)
-            if result.is_error():
-                err = result.get_error()
-                if made_progress(current, err):
-                    return ParseResult(err, pos)
-                break
-            (f, operand), remaining = result.get_value()
-            if remaining == current:
-                break  # op and operand both zero-width: not a step, as in zero_or_more.
-            acc = f(acc, operand)
-            current = remaining
-        return ParseResult(acc, current)
-    return parses_chainl1
+    def fold_left(parts):
+        acc, rest = parts
+        for f, y in rest.slice():
+            acc = f(acc, y)
+        return acc
+    return adapt(fold_left, chain(p, zero_or_more(chain(op, p))))
 
 def chainl(
     p: Callable[[Position[BXS]], ParseResult[A, BXS]],
@@ -1288,31 +1379,24 @@ def chainr1(
     Like `chainl1`, but folds right-associatively: `p1 op1 p2 op2 p3`
     becomes `op1(p1, op2(p2, p3))` -- the shape a right-associative binary
     operator (exponentiation, cons-style list construction) needs.
-    Implemented directly recursively (per Hutton & Meijer section 4.3)
-    rather than iteratively, since the right fold naturally wants the
-    rightmost operand resolved first:
+    Hutton & Meijer section 4.3 write it recursively:
 
         chainr1 p op = p >>= rest
           where rest x = (do {f <- op; y <- chainr1 p op; return (f x y)}) +++ return x
 
-    The `op`-then-rest sequence is judged by whether it consumed input,
-    exactly as in `chainl1`: a failure without progress ends the chain at
-    `x`; a failure after progress propagates.
+    Here it parses the same flat sequence `chainl1` does and folds it from
+    the right when forced, so the `op`-then-operand steps are judged by
+    whether they consumed input exactly as in `chainl1`.
     """
-    def parses_chainr1(pos: Position[BXS]) -> ParseResult[A, BXS]:
-        first_result = p(pos)
-        if first_result.is_error():
-            return ParseResult(first_result.get_error(), pos)
-        x, current = first_result.get_value()
-        rest_result = chain(op, parses_chainr1)(current)
-        if rest_result.is_error():
-            err = rest_result.get_error()
-            if made_progress(current, err):
-                return ParseResult(err, pos)
-            return ParseResult(x, current)
-        (f, y), remaining = rest_result.get_value()
-        return ParseResult(f(x, y), remaining)
-    return parses_chainr1
+    def fold_right(parts):
+        x, rest = parts
+        pairs = rest.slice()                       # x f1 y1 f2 y2 ...  ->  f1(x, f2(y1, y2))
+        operands = [x] + [y for _, y in pairs]
+        acc = operands[-1]
+        for (f, _), y in zip(reversed(pairs), reversed(operands[:-1])):
+            acc = f(y, acc)
+        return acc
+    return adapt(fold_right, chain(p, zero_or_more(chain(op, p))))
 
 def chainr(
     p: Callable[[Position[BXS]], ParseResult[A, BXS]],
@@ -1384,7 +1468,7 @@ def format_result(parser: Callable[[Position[str]], ParseResult[A, str]], source
     """
     result = parser(start_of(source))
     if result.is_success():
-        value, _ = result.get_value()
+        value, _ = result.force()
         return repr(value)
     return format_error(result.get_error(), source)
 

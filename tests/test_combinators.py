@@ -38,7 +38,7 @@ def test_chain():
     parser = chain(integer_parse, whitespace_parse)
     result = parser(test_str)
     assert result.is_success()
-    (int_value, whitespace_value), remaining = result.get_value()
+    (int_value, whitespace_value), remaining = result.force()
     assert (int_value.slice(), whitespace_value.slice()) == ("123", " ")
     assert remaining.index == 4
 
@@ -51,7 +51,7 @@ def test_either():
     test_str1 = start_of("hello world")
     result1 = either_parser(test_str1)
     assert result1.is_success()
-    value1, remaining = result1.get_value()
+    value1, remaining = result1.force()
     assert value1.slice() == "hello"
     assert value1.start == 0
     assert value1.end == 5
@@ -60,7 +60,7 @@ def test_either():
     test_str2 = start_of("123 abc")
     result2 = either_parser(test_str2)
     assert result2.is_success()
-    value2, remaining = result2.get_value()
+    value2, remaining = result2.force()
     assert value2.slice() == "123"
     assert remaining.index == 3
 
@@ -75,7 +75,7 @@ def test_entire():
     test_str1 = start_of("123")
     result1 = total_int(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == "123"
     assert remaining1.remaining_len() == 0
 
@@ -88,7 +88,7 @@ def test_eof():
     test_str1 = start_of("")
     result1 = eof(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1 is None
     assert remaining1.remaining_len() == 0
 
@@ -114,28 +114,28 @@ def test_zero_or_more():
     test_str1 = start_of("aaabbb")
     result1 = parse_as(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert list(map(lambda bs: bs.slice(), value1.slice())) == ["a", "a", "a"]
     assert remaining1.index == 3
 
     test_str2 = start_of("bbb")
     result2 = parse_as(test_str2)
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert len(value2) == 0
     assert remaining2.index == 0
 
     test_str3 = start_of("")
     result3 = parse_as(test_str3)
     assert result3.is_success()
-    value3, remaining3 = result3.get_value()
+    value3, remaining3 = result3.force()
     assert len(value3) == 0
     assert remaining3.remaining_len() == 0
 
     test_str4 = start_of("aaaaa")
     result4 = parse_as(test_str4)
     assert result4.is_success()
-    value4, remaining4 = result4.get_value()
+    value4, remaining4 = result4.force()
     assert list(map(lambda bs: bs.slice(), value4.slice())) == ["a"] * 5
     assert remaining4.remaining_len() == 0
 
@@ -160,7 +160,7 @@ def test_one_or_more():
     test_str1 = start_of("aaabbb")
     result1 = parse_as(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert list(map(lambda bs: bs.slice(), value1.slice())) == ["a"] * 3
     assert remaining1.index == 3
 
@@ -175,7 +175,7 @@ def test_one_or_more():
     test_str4 = start_of("aaaaa")
     result4 = parse_as(test_str4)
     assert result4.is_success()
-    value4, remaining4 = result4.get_value()
+    value4, remaining4 = result4.force()
     assert list(map(lambda bs: bs.slice(), value4.slice())) == ["a"] * 5
     assert remaining4.remaining_len() == 0
 
@@ -190,14 +190,14 @@ def test_optional():
     test_str1 = start_of("hello world")
     result1 = optional_hello(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == "hello"
     assert remaining1.index == 5
 
     test_str2 = start_of("goodbye world")
     result2 = optional_hello(test_str2)
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert value2.slice() == "default"
     assert remaining2.index == 0
 
@@ -223,7 +223,7 @@ def test_label():
     test_str1 = start_of("hello world")
     result1 = labeled(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == "hello"
     assert remaining1.index == 5
 
@@ -283,20 +283,20 @@ def test_many_till():
     # Elements up to the closer; the closer is consumed and returned.
     parse_char = regex(re.compile(r"[^\]]"))
     body = many_till(parse_char, parse_close)
-    (chars, close), remaining = body(start_of("abc]x")).get_value()
+    (chars, close), remaining = body(start_of("abc]x")).force()
     assert [c.slice() for c in chars.slice()] == ["a", "b", "c"]
     assert close.slice() == "]"
     assert remaining.index == 4
 
     # Closer immediately: zero elements.
-    (chars, close), remaining = body(start_of("]")).get_value()
+    (chars, close), remaining = body(start_of("]")).force()
     assert len(chars) == 0
     assert remaining.index == 1
 
     # The closer is tried first, so an element parser that would also
     # match it never swallows it.
     anything = regex(re.compile(r"."))
-    (chars, _), remaining = many_till(anything, parse_close)(start_of("a]b]")).get_value()
+    (chars, _), remaining = many_till(anything, parse_close)(start_of("a]b]")).force()
     assert [c.slice() for c in chars.slice()] == ["a"]
     assert remaining.index == 2
 
@@ -326,11 +326,11 @@ def test_bracketed_separated_list_is_chain_sepby_close():
     parse_a = literal("a")
     parse_list = chain(literal("["), sepby(parse_a, literal(",")), literal("]"))
 
-    (_, items, _), remaining = parse_list(start_of("[a,a]")).get_value()
+    (_, items, _), remaining = parse_list(start_of("[a,a]")).force()
     assert [x.slice() for x in items.slice()] == ["a", "a"]
     assert remaining.index == 5
 
-    (_, items, _), remaining = parse_list(start_of("[]")).get_value()
+    (_, items, _), remaining = parse_list(start_of("[]")).force()
     assert len(items) == 0
 
     # Trailing separator: the element after a matched separator is
@@ -357,7 +357,7 @@ def test_bracketed_separated_list_is_chain_sepby_close():
 def test_until_is_deprecated_but_still_works():
     with pytest.warns(DeprecationWarning, match="many_till"):
         parse_as = until(literal("]"), literal("a"), literal(","))
-    value, remaining = parse_as(start_of("a,a]")).get_value()
+    value, remaining = parse_as(start_of("a,a]")).force()
     assert len(value) == 2
     assert remaining.index == 3  # terminator peeked, not consumed: the old behaviour
 
@@ -432,7 +432,7 @@ def test_between():
     test_str1 = start_of("(a)")
     result1 = parse_between(test_str1)
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == "a"
     assert remaining1.remaining_len() == 0
 
@@ -468,14 +468,14 @@ def test_sepby1():
 
     result1 = parser(start_of("1,2,3"))
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == [1, 2, 3]
     assert remaining1.remaining_len() == 0
 
     # A single element, no separator, is still a valid (length-1) sequence.
     result2 = parser(start_of("42"))
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert value2.slice() == [42]
     assert remaining2.remaining_len() == 0
 
@@ -483,7 +483,7 @@ def test_sepby1():
     # unconsumed, not swallowed or errored on.
     result3 = parser(start_of("1,2,3-rest"))
     assert result3.is_success()
-    value3, remaining3 = result3.get_value()
+    value3, remaining3 = result3.force()
     assert value3.slice() == [1, 2, 3]
     assert remaining3.index == 5
 
@@ -506,14 +506,14 @@ def test_sepby():
 
     result1 = parser(start_of("1,2,3"))
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1.slice() == [1, 2, 3]
     assert remaining1.remaining_len() == 0
 
     # Unlike sepby1, zero elements succeeds with an empty result.
     result2 = parser(start_of("nope"))
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert len(value2) == 0
     assert remaining2.index == 0
 
@@ -525,7 +525,7 @@ def test_sepby1_between():
 
     result = ints(start_of("[1,42,17]"))
     assert result.is_success()
-    value, remaining = result.get_value()
+    value, remaining = result.force()
     assert value.slice() == [1, 42, 17]
     assert remaining.remaining_len() == 0
 
@@ -543,17 +543,17 @@ def test_chainl1():
 
     result1 = expr(start_of("1+2-3"))
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1 == 0  # (1+2)-3, left-associative.
     assert remaining1.remaining_len() == 0
 
     result2 = expr(start_of("1-2-3"))
-    value2, _ = result2.get_value()
+    value2, _ = result2.force()
     assert value2 == -4  # (1-2)-3, not 1-(2-3) = 2.
 
     # A single operand with no operator is still valid.
     result3 = expr(start_of("42"))
-    value3, _ = result3.get_value()
+    value3, _ = result3.force()
     assert value3 == 42
 
     # No operand at all: chainl1 fails (it requires at least one).
@@ -575,13 +575,13 @@ def test_chainl():
     expr = chainl(nat, addop, 0)
 
     result1 = expr(start_of("1+2+3"))
-    value1, _ = result1.get_value()
+    value1, _ = result1.force()
     assert value1 == 6
 
     # No operand at all: chainl returns the default instead of failing.
     result2 = expr(start_of("abc"))
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert value2 == 0
     assert remaining2.index == 0
 
@@ -594,16 +594,16 @@ def test_chainr1():
 
     result1 = expr(start_of("2^3^2"))
     assert result1.is_success()
-    value1, remaining1 = result1.get_value()
+    value1, remaining1 = result1.force()
     assert value1 == 512
     assert remaining1.remaining_len() == 0
 
     result2 = expr(start_of("4^2"))
-    value2, _ = result2.get_value()
+    value2, _ = result2.force()
     assert value2 == 16
 
     result3 = expr(start_of("7"))
-    value3, _ = result3.get_value()
+    value3, _ = result3.force()
     assert value3 == 7
 
     assert expr(start_of("^2")).is_error()
@@ -622,12 +622,12 @@ def test_chainr():
     expr = chainr(nat, expop, 1)
 
     result1 = expr(start_of("2^3^2"))
-    value1, _ = result1.get_value()
+    value1, _ = result1.force()
     assert value1 == 512
 
     result2 = expr(start_of("abc"))
     assert result2.is_success()
-    value2, remaining2 = result2.get_value()
+    value2, remaining2 = result2.force()
     assert value2 == 1
     assert remaining2.index == 0
 
@@ -650,15 +650,15 @@ def test_zero_width_separator_commits_to_nothing():
 
     r1 = chainl1(nat, zero_width_op)(start_of("1x"))
     assert r1.is_success(), r1
-    assert r1.get_value()[0] == 1 and r1.get_value()[1].index == 1
+    assert r1.force()[0] == 1 and r1.force()[1].index == 1
 
     r2 = chainr1(nat, zero_width_op)(start_of("1x"))
     assert r2.is_success(), r2
-    assert r2.get_value()[0] == 1 and r2.get_value()[1].index == 1
+    assert r2.force()[0] == 1 and r2.force()[1].index == 1
 
     r3 = sepby1(nat, zero_width_sep)(start_of("1x"))
     assert r3.is_success(), r3
-    assert r3.get_value()[0].slice() == [1]
+    assert r3.force()[0].slice() == [1]
 
     # sepby1 p (return ()) == many1 p, on inputs with several elements
     for src in ["abc", "ab1", "a", ""]:
@@ -666,15 +666,15 @@ def test_zero_width_separator_commits_to_nothing():
         b = one_or_more(letter)(start_of(src))
         assert a.is_success() == b.is_success(), src
         if a.is_success():
-            assert [x.slice() for x in a.get_value()[0].slice()] == [x.slice() for x in b.get_value()[0].slice()]
-            assert a.get_value()[1].index == b.get_value()[1].index
+            assert [x.slice() for x in a.force()[0].slice()] == [x.slice() for x in b.force()[0].slice()]
+            assert a.force()[1].index == b.force()[1].index
 
     # An optional separator (zero-width when absent) is usable, and a
     # trailing separator still commits once it has consumed input.
     opt_comma = regex(re.compile(r",?"))
     r4 = sepby1(nat, opt_comma)(start_of("1,2 3"))
     assert r4.is_success()
-    assert r4.get_value()[0].slice() == [1, 2]
+    assert r4.force()[0].slice() == [1, 2]
     r5 = sepby1(nat, opt_comma)(start_of("1,2,"))
     assert r5.is_error()
     assert r5.get_error().offset[0] == 4
