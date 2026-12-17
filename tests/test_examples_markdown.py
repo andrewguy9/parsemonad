@@ -10,8 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples"))
 
 from markdown_ast import (
-    Bold, BulletList, Code, Header, Italic, Link, ListItem, Paragraph,
-    Text, parse_inline_text, parse_markdown,
+    BlockQuote, Bold, BulletList, Code, Header, Italic, Link, ListItem,
+    Paragraph, Text, parse_inline_text, parse_markdown,
 )
 
 
@@ -195,3 +195,25 @@ def test_inline_triple_star_is_the_documented_known_limitation():
 
 def test_inline_empty_string():
     assert parse_inline_text("") == []
+
+
+def test_block_quote_holds_a_document():
+    doc = "> # Title\n> Some **bold**\n> - one\n> - two\n"
+    assert parse_markdown(doc) == [BlockQuote([
+        Header(1, [Text("Title")]),
+        Paragraph([Text("Some "), Bold([Text("bold")])]),
+        BulletList([ListItem([Text("one")]), ListItem([Text("two")])]),
+    ])]
+
+
+def test_block_quote_interrupts_a_paragraph_and_nests():
+    doc = "para\n> quoted\n> > deeper\n"
+    assert parse_markdown(doc) == [
+        Paragraph([Text("para")]),
+        BlockQuote([Paragraph([Text("quoted")]), BlockQuote([Paragraph([Text("deeper")])])]),
+    ]
+
+
+def test_inline_span_across_quoted_lines():
+    # The bold crosses a line of the quote; the inline grammar never sees the prefixes.
+    assert parse_markdown("> **a\n> b**\n") == [BlockQuote([Paragraph([Bold([Text("a b")])])])]

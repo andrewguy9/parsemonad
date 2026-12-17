@@ -69,6 +69,9 @@ pip install -e ".[dev]"
 pytest
 ```
 
+Changes between releases, and what to adjust when upgrading, are in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## How it works
 
 That trace isn't bolted on after the fact — it falls out of how the
@@ -247,34 +250,68 @@ node, and returns containers unchanged when nothing inside them was a
 node, so forcing a tree twice is free and forcing a tree with no adapts
 in it is the identity.
 
-A grammar with two stages, where one parse's output is another's input,
-keeps both in the tree if the second stage is written as a rule rather
-than called inside a builder: `reparse(derive, inner, parser)` runs
-`parser`, derives the next stage's text from its value, runs `inner`
-over that, and places `inner`'s Nodes under `parser`'s. The classic
-case is a lexer feeding a parser, and `examples/lexer_parser.py` is
-that: an S-expression lexer over `str` whose tokens are labelled Nodes,
-and a parser over the list of those Nodes, so a parsed list's leaves
-are the lexer's tokens and its span is a range of token indices that
-the tokens themselves map back to the file. When the next stage's input is a
-view of an input already parsed, `reparse` runs the inner grammar in
-place, over that window of the same Store, so its Nodes are in the
-outer coordinates with nothing to map.
+**Two grammars, one tree.** Some input is one language inside another:
+a lexer's tokens inside a file, a Markdown document inside the `> `
+lines of a block quote, a header inside the file that `#include`s it.
+`reparse(derive, inner, parser)` runs the outer grammar, hands what it
+found to `derive`, which returns the inner grammar's input, and runs
+`inner` over that input from offset 0, as if it were the whole world.
+Written as a rule rather than as a call inside a builder, the inner
+grammar's Nodes hang under the outer rule's in the tree, are found by
+`children`/`select`, and are forced with the rest. `examples/lexer_parser.py`
+is a lexer feeding a parser this way; `examples/markdown_ast.py` parses
+block quotes this way, collecting the `> ` lines, dropping the prefixes
+with `project`, and running the ordinary block grammar over the result,
+so nothing in that grammar knows it is inside a quote. Only content
+that is not a contiguous range of the file needs this; a header or a
+paragraph is parsed where it lies.
 
-Staging is a choice, not a requirement. The markdown example is one
-grammar over the file, block rules and inline rules together, and its
-tree has the same shape and the same file spans a staged version would
-give: `select(tree, "paragraph")[-1]` is a Node over the paragraph's
-characters, its `bold span` and `text` children are over theirs. A
-paragraph's line breaks are in the tree as newlines, and the `Text`
-builder turns them into spaces: the tree keeps what the file says, the
-value gets the convenience.
+**Coordinates.** A Node's `span` is relative to its `store`, the input
+its rule ran over, so a Node inside a quote has offsets into the
+prefix-free text. Every Store made by `reparse` carries the source map
+back to its parent, `pieces`, built from what `derive` returned: one
+run for a window of earlier input, one run per view for a `project`,
+one per token for a list of Nodes. So relative and absolute are two
+readings of one Node, and nothing is stored twice:
 
-Everything built on top of a span — turning an edit to a node into a
-patch on the original, tracking it through later edits — is
-deliberately left to the caller. `parsemonad`'s job ends
-at producing a tree that knows where it came from, in the coordinates
-of whatever it parsed.
+```python
+tree, _ = parse_document(start_of(doc)).get_tree()
+bold = select(select(tree, "blockquote")[0], "bold span")[0]
+bold.span              # (9, 22)        in the quote's text
+bold.text()            # '**bold\nspan**'
+source_segments(bold)  # [(221, 228), (230, 236)]   the runs of the file it came from
+source_span(bold)      # (221, 236)                 their hull, with the dropped "> " inside it
+```
+
+`source_segments` is the shape an editor or a provenance tool wants: a
+list of `(lo, hi)` ranges of the original, which together are exactly
+the Node's text, and which an edit to that Node writes back to without
+touching the bytes between them. For a Node over the file itself the
+list has one entry and is its span.
+
+**Universes.** A Store whose offsets translate into its parent's is in
+the parent's *universe*; the file is the universe of its windows,
+projections and token lists. A Store that `derive` hands over whole,
+`Store(text, name="util.h")` for an included file, is a universe of
+its own: its offsets are its own, and all that is recorded is which
+range of the outer input brought it in. `source_segments` stops at the
+universe by default and `origins(node)` goes on through each enclosing
+one, innermost first, the way a compiler says "in file included from".
+
+**Errors are placed the same way.** A `ParseError` carries the Store its
+offset is into, as a Node carries the Store its span is into, and an
+error from an inner grammar is never rewritten on the way out:
+`source_span`, `origins` and `format_error` place it through the same
+maps when asked, and `made_progress` maps it into the Store it is being
+compared in. A failure in an included file formats against the header's
+text with an `included from` line, and counts as a committed failure
+for `either`, since the branch consumed the directive to get there.
+
+Everything built on top of a span -- turning an edit to a node into a
+patch on the original, tracking it through later edits -- is
+deliberately left to the caller. `parsemonad`'s job ends at producing a
+tree that knows where it came from, in the coordinates of whatever it
+parsed, and at saying how those coordinates relate to the original.
 
 ## API
 
@@ -282,10 +319,10 @@ of whatever it parsed.
 
 | Name | Description |
 |---|---|
-| `Store(data, parent=None)` | The one backing sequence (`str`/`list`) a parse runs over. Constructed once per parse by `start_of`; `reparse` makes one per stage, with the stage before it as `parent`, so any Store leads back to the original input. |
-| `Position(store, index, end=None)` | A cursor into a `Store`, comparable when two positions share a store. `end` is where its input stops: the Store's length, or the edge of the window `reparse` runs an inner grammar in. |
-| `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
-| `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
+| `Store(data, parent=None, pieces=None, name=None)` | The backing sequence (`str`/`list`) a parse runs over, and its place among the inputs of a staged parse. Constructed once per parse by `start_of`; `reparse` makes one per stage, with the stage before it as `parent` and `pieces` as the source map to it: `(lo, hi, parent_lo, parent_hi)` per run of this input that came from one range of the parent's. The root's map is the identity. `to_parent(i)` and `to_child(j)` are the two directions; `segments(lo, hi)` the parent ranges of a span. Coordinates are relative to a Store, and each Store belongs to a `universe`: itself if it has no parent, else its parent's, except that `reparse` makes a Store handed to it by `derive` a universe of its own. A window or projection is in its parent's universe; an included file is a new one. `name` is descriptive, for `origins` and `format_error`. |
+| `Position(store, index)` | A cursor into a `Store`, comparable when two positions share a store. |
+| `start_of(data, name=None)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. `name` names the universe, for `origins`. |
+| `ParseError(error, offset, cause=None, generic=False, store=None)` | A failure: a message, an `(start, end)` offset into `store`, and an optional `cause` (the more specific error this one wraps). `store` is the Store the offset is into, as a Node's `store` is for its `span`: an error from a stage `reparse` ran keeps that stage's Store and coordinates, and `source_span`, `origins` and `format_error` place it through the source maps on demand. |
 | `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(built value, remaining)`; `.get_tree()` gives `(raw tree, remaining)`, the Node tree with every build still deferred. |
 | `made_progress(start, err)` | True if `err` reflects real progress past `start` — the position comparison `either`/`zero_or_more`/`optional` use to decide whether to swallow a failure or propagate it. |
 | `offset_of(position)` | The absolute `(start, end)` offset for a `Position`. |
@@ -346,9 +383,12 @@ of whatever it parsed.
 | `chainr1(p, op)` | Like `chainl1`, but folds right-associatively. |
 | `chainl(p, op, default)` / `chainr(p, op, default)` | Like `chainl1`/`chainr1`, but return `default` instead of failing when `p` doesn't match at all. |
 | `entire(parser)` | Requires `parser` to consume all remaining input. |
-| `reparse(derive, inner, parser, locate=None)` | Runs `parser`, then runs `inner` over `derive(value)`, the next stage's input; gives `Reparsed(outer, inner)`. Two-stage parsing as one rule, so the second stage's Nodes sit under the first's in the parse tree. A derived input that is a view (`BoundedString`/`BoundedArray`) of an input already parsed is parsed in place, in that input's coordinates. Any other input gets a fresh Store; a failure in it is re-based with `locate(derived, i)`, by default at the token for a list of Nodes. |
+| `reparse(derive, inner, parser)` | Runs `parser`, then runs `inner` over a fresh Store of `derive(value)` from offset 0; gives `Reparsed(outer, inner)`. Two-stage parsing as one rule, so the second stage's Nodes sit under the first's in the parse tree. The new Store's source map comes from what `derive` returned: a view (`BoundedString`/`BoundedArray`) of an input already parsed is one piece; a `Projection` keeps its pieces; a list of Nodes from one Store is one piece per token; a `Store` (`Store(text, name="util.h")`) is a new universe whose one piece records the range `parser` consumed, as "included from"; anything else is a universe of its own with no map in. A failure in `inner` is returned as it is, in the inner Store with that Store on it, and placed through the maps when compared or formatted. |
+| `project(views)` | The concatenation of several views of one input, with the source map saying where each run came from, as a `Projection(data, pieces, source)` for `reparse`. Block-quote lines with their `> ` dropped, say. |
 | `kind(name)` | Over a list of Nodes from an earlier stage, matches one that `label(name, ...)` produced. |
-| `source_span(node)` | Where a Node is in the original input, whichever stage made it: itself, or through the earlier-stage Nodes it consumed. |
+| `source_segments(x, into=None)` | The ranges of its universe (or of `into`) a Node covers, through every stage's source map: one range usually, several when its text crossed something a projection dropped. For a `ParseError`, the point it failed at. |
+| `source_span(x, into=None)` | Where a Node or a `ParseError` is in its universe (or in `into`) as one range, the hull of `source_segments`. |
+| `origins(x)` | Where a Node or a `ParseError` is, universe by universe, innermost first: `[(Store(util.h), (7, 14)), (Store(main.c), (7, 25))]` for a declaration in an included header. |
 | `eof` | Succeeds only at the end of input; use as the last step of a top-level `chain(...)`. |
 | `adapt(bld, parser)` | Transforms a successful parse's value with `bld`, deferred: returns a `Node` holding `bld`, the value and the span, built by `force`. |
 | `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`; on success, names the `Node` so it can be found with `children`/`select`. |
@@ -618,8 +658,8 @@ the newer ones lean on other traditions. This is the map.
 | Lazy `adapt`: the parse result is a `Node` tree with spans, and `force` is the fold that builds values | Lossless concrete syntax trees: Roslyn's [red-green trees](https://ericlippert.com/2012/06/08/red-green-trees/) and rust-analyzer's [rowan](https://rust-lang.github.io/rust-analyzer/syntax/index.html), where the full-fidelity tree is primary and the typed view is derived | Hutton & Meijer build values eagerly through `return` and bind, and nothing remembers where a value came from. Here the builders are the typed view, deferred. |
 | Labelled rules as the navigation vocabulary: `children`, `walk`, `select` | tree-sitter's named nodes, where only rules the grammar names appear in the tree a consumer walks | Here the same `label` names an error frame and a tree node, so the names that explain a failure are the names you navigate by. |
 | Staged grammars: a parser over a list of an earlier grammar's `Node`s, matched by `kind` | Parsec being polymorphic over its token stream, so a parser can run over a lexer's tokens as readily as over characters | Hutton & Meijer argue the opposite in section 7, that `token` and `junk` make a separate lexer unnecessary. Both are available here; `examples/json_parser.py` is the one-grammar way and `examples/lexer_parser.py` the staged way. |
-| `reparse` in place: an inner grammar run over a window of the same input, `Position.end`, Nodes in the outer coordinates | [tree-sitter-markdown](https://github.com/tree-sitter-grammars/tree-sitter-markdown), which is two grammars, block and inline, the inline one run over included ranges of the same file | Arrived at from the other direction, as a combinator rather than a parser API. The markdown example was built this way, then rewritten as one grammar once it was clear the tree came out the same. |
-| Re-basing an inner stage's errors when it ran over a fresh Store | Megaparsec's `region` combinator (since 5.3.0), which rewrites the errors a wrapped parser raises | Here the rewrite is a position map (`locate`), defaulted for a list of Nodes to the token the error happened on. |
+| Projections: a stage's input assembled from pieces of an earlier one, with a source map per Store (`project`, `Store.pieces`, `source_segments`) | Source maps as compilers keep them through translation phases (C's line splicing before tokenizing), and [tree-sitter-markdown](https://github.com/tree-sitter-grammars/tree-sitter-markdown), whose inline grammar runs over included ranges of the file | Here the map is built from the views the outer grammar already produced, so the derivation is never computed after the fact. A block quote is the motivating case: its content is not a range of the file. Blocks that are a range (headers, paragraphs) are parsed where they lie, in one grammar. |
+| An inner stage's errors placed in the outer input | Megaparsec's `region` combinator (since 5.3.0), which rewrites the errors a wrapped parser raises as they pass | Here nothing is rewritten: an error keeps its Store and coordinates like a Node, and is placed through the Stores' source maps when compared or formatted. |
 | Whitespace skipped around a token and excluded from its span (`tok`) | The convention in [pest](https://pest.rs) and [chumsky](https://github.com/zesterer/chumsky): padding belongs to the rule outside, the span to the rule inside | Only a convention here; the paper's `token` combinator skips trailing junk and gives it no span, because it has no spans. |
 
 So the lineage is: the vocabulary and the reader monad from Hutton &

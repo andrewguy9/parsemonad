@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parsemonad"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Parsec-style parser combinator library with position-based backtracking and stack-trace-style error messages."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,6 +31,7 @@ classifiers = [
 Homepage = "https://github.com/andrewguy9/parsemonad"
 Repository = "https://github.com/andrewguy9/parsemonad"
 Issues = "https://github.com/andrewguy9/parsemonad/issues"
+Changelog = "https://github.com/andrewguy9/parsemonad/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
