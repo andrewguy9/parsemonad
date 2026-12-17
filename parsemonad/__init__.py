@@ -1,6 +1,6 @@
 import warnings
 from collections.abc import Generator, Sized
-from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Type, TypeVar, Tuple, Union
+from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Set, Type, TypeVar, Tuple, Union
 
 __all__ = [
     # core types
@@ -17,7 +17,7 @@ __all__ = [
     "chain", "either", "zero_or_more", "one_or_more", "optional",
     "many_till", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
     # deferred building
-    "Node", "force", "children", "walk",
+    "Node", "force", "children", "walk", "select",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
     # context (reader monad)
     "get_context", "with_context",
@@ -874,26 +874,37 @@ class Node(Generic[A]):
     A build that has not happened yet. `bld` is the builder `adapt` was
     given, `value` is what the wrapped parser produced (it may contain
     Nodes from inner adapts), `span` is the [start, end) range of the Store
-    the rule consumed, and `name` is the name of the `label` directly
-    around this rule, if any. `force(node)` performs the build and caches
-    it; `node.span` and the structure under `node.value` are available
-    without building anything.
+    the rule consumed, `store` is that Store, and `names` are the names of
+    the `label`s directly around this rule, innermost first (empty for an
+    unlabelled rule). `force(node)` performs the build and caches it;
+    `node.span`, `node.text()` and the structure under `node.value` are
+    available without building anything.
     """
-    __slots__ = ("bld", "value", "span", "name", "_built")
+    __slots__ = ("bld", "value", "span", "store", "names", "_built")
     _UNBUILT = object()
 
-    def __init__(self, bld: Callable[[Any], A], value: Any, span: Span, name: Optional[str] = None):
+    def __init__(self, bld: Callable[[Any], A], value: Any, span: Span, store: Store, names: Tuple[str, ...] = ()):
         self.bld = bld
         self.value = value
         self.span = span
-        self.name = name
+        self.store = store
+        self.names = names
         self._built = Node._UNBUILT
+
+    @property
+    def name(self) -> Optional[str]:
+        """The innermost label's name, or None for an unlabelled rule."""
+        return self.names[0] if self.names else None
+
+    def text(self) -> Any:
+        """The input this rule consumed, as a slice of the Store's data."""
+        return self.store.data[self.span[0]:self.span[1]]
 
     def force(self) -> A:
         return force(self)
 
     def __repr__(self) -> str:
-        tag = self.name or getattr(self.bld, "__name__", "adapt")
+        tag = "/".join(self.names) if self.names else getattr(self.bld, "__name__", "adapt")
         return f"Node({tag!s} {self.span[0]}:{self.span[1]})"
 
 
@@ -940,16 +951,51 @@ def _nodes_in(x: Any) -> List[Node]:
     return []
 
 
+def _named_in(nodes: List[Node]) -> List[Node]:
+    out: List[Node] = []
+    for n in nodes:
+        out += [n] if n.names else _named_in(_nodes_in(n.value))
+    return out
+
+
 def children(node: Node) -> List[Node]:
-    """The Nodes directly under `node`, looking through the tuples and arrays between them, in source order."""
-    return _nodes_in(node.value)
+    """
+    The labelled Nodes directly under `node`, in source order. Unlabelled
+    Nodes (the adapts inside `tok`, punctuation, a builder that only
+    reshapes a tuple) are looked through: their labelled descendants are
+    `node`'s children. Labelled rules are the structure of the tree; the
+    rest is plumbing, still there under `node.value` for anyone debugging
+    a grammar.
+    """
+    return _named_in(_nodes_in(node.value))
 
 
 def walk(node: Node) -> Iterator[Node]:
-    """`node` and every Node below it, depth first, in source order."""
+    """`node` and every labelled Node below it, depth first, in source order."""
     yield node
     for child in children(node):
         yield from walk(child)
+
+
+def select(node: Node, *names: str) -> List[Node]:
+    """
+    The Nodes below `node` matching a path of label names, in source order.
+    Each name matches a labelled descendant (not only a child) of the
+    previous match, like XPath's `//`: `select(tree, "object", "string")`
+    gives every string anywhere inside an object. A Node with several
+    labels matches any of them.
+    """
+    found = [node]
+    for name in names:
+        seen: Set[int] = set()
+        step: List[Node] = []
+        for n in found:
+            for d in walk(n):
+                if d is not n and name in d.names and id(d) not in seen:
+                    seen.add(id(d))
+                    step.append(d)
+        found = step
+    return found
 
 
 def adapt(
@@ -967,7 +1013,7 @@ def adapt(
         if result.is_error():
             return ParseResult(result.get_error(), p)
         value, remaining = result.get_value()
-        return ParseResult(Node(bld, value, (p.index, remaining.index)), remaining)
+        return ParseResult(Node(bld, value, (p.index, remaining.index), p.store), remaining)
     return parses_adapt
 
 def label(
@@ -1010,10 +1056,10 @@ def label(
             wrapped = ParseError(f"Failed to parse {name}", offset_of(p), cause=cause)
             return ParseResult(wrapped, p)
         value, remaining = result.get_value()
-        if isinstance(value, Node) and value.name is None:
-            value.name = name
+        if isinstance(value, Node):
+            value.names = value.names + (name,)
             return result
-        return ParseResult(Node(_identity, value, (p.index, remaining.index), name=name), remaining)
+        return ParseResult(Node(_identity, value, (p.index, remaining.index), p.store, names=(name,)), remaining)
     return parses_label
 
 def lazy(get_parser: Callable[[], Callable[[Position[BXS]], ParseResult[A, BXS]]]

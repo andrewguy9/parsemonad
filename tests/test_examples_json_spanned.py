@@ -51,10 +51,11 @@ def test_errors_agree_with_the_original_parser():
         a = sp.parse_json(start_of(doc))
         b = plain.parse_json(start_of(doc))
         assert a.is_error() and b.is_error(), doc
-        ea, eb = a.get_error(), b.get_error()
-        while ea.cause is not None and eb.cause is not None:
-            ea, eb = ea.cause, eb.cause
-        assert ea.offset == eb.offset, doc
+        def deepest(e):
+            while e.cause is not None:
+                e = e.cause
+            return e
+        assert deepest(a.get_error()).offset == deepest(b.get_error()).offset, doc
 
 
 def test_scalar_spans_are_tight():

@@ -1,0 +1,145 @@
+"""
+The raw result of a parse is a tree of Nodes. These tests cover looking at
+it without forcing it: names, spans, text, and navigation by label.
+"""
+import re
+import sys
+import os
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
+
+from parsemonad import (
+    Node, start_of, adapt, label, chain, either, literal, regex, zero_or_more, sepby,
+    force, children, walk, select,
+)
+import json_parser
+import markdown_ast as md
+
+
+def _parse(parser, text):
+    r = parser(start_of(text))
+    assert not r.is_error(), r.get_error()
+    return r.get_value()[0]
+
+
+# -- Node itself -----------------------------------------------------------
+
+def test_adapt_returns_a_node_with_span_and_text():
+    n = _parse(adapt(lambda v: int(v.slice()), regex(re.compile(r"\d+"))), "42")
+    assert isinstance(n, Node)
+    assert n.span == (0, 2)
+    assert n.text() == "42"
+    assert n.names == () and n.name is None
+    assert force(n) == 42
+
+
+def test_force_is_cached_and_builder_runs_once():
+    calls = []
+    def build(v):
+        calls.append(v)
+        return int(v.slice())
+    n = _parse(adapt(build, regex(re.compile(r"\d+"))), "7")
+    assert calls == []
+    assert force(n) == 7 and force(n) == 7
+    assert len(calls) == 1
+
+
+def test_label_names_the_node_it_wraps_and_stacks():
+    n = _parse(label("outer", label("inner", adapt(lambda v: int(v.slice()), regex(re.compile(r"\d+"))))), "5")
+    assert n.names == ("inner", "outer")
+    assert n.name == "inner"
+    assert repr(n) == "Node(inner/outer 0:1)"
+
+
+def test_label_over_either_is_one_node_with_both_names():
+    num = label("number", adapt(lambda v: int(v.slice()), regex(re.compile(r"\d+"))))
+    word = label("word", adapt(lambda v: v.slice().upper(), regex(re.compile(r"[a-z]+"))))
+    value = label("value", either(num, word))
+    assert _parse(value, "12").names == ("number", "value")
+    assert _parse(value, "ab").names == ("word", "value")
+
+
+def test_label_on_a_non_node_value_makes_an_identity_node():
+    n = _parse(label("digits", regex(re.compile(r"\d+"))), "99")
+    assert isinstance(n, Node) and n.names == ("digits",)
+    assert force(n).slice() == "99"
+
+
+# -- navigation ------------------------------------------------------------
+
+def test_children_looks_through_unlabelled_plumbing():
+    item = label("item", adapt(lambda v: int(v.slice()), regex(re.compile(r"\d+"))))
+    # Two unlabelled adapts between the list and its items: one around the
+    # separated sequence, one around the whole bracketed rule.
+    items = adapt(lambda arr: arr.slice(), sepby(item, literal(",")))
+    lst = label("list", adapt(lambda t: t[1], chain(literal("["), items, literal("]"))))
+    n = _parse(lst, "[1,2,3]")
+    assert [c.name for c in children(n)] == ["item", "item", "item"]
+    assert [c.text() for c in children(n)] == ["1", "2", "3"]
+    assert force(n) == [1, 2, 3]
+
+
+def test_unlabelled_rules_are_not_in_the_labelled_tree():
+    item = adapt(lambda v: int(v.slice()), regex(re.compile(r"\d+")))                 # no label
+    lst = label("list", adapt(lambda arr: arr.slice(), sepby(item, literal(","))))
+    n = _parse(lst, "1,2")
+    assert children(n) == []
+    assert force(n) == [1, 2]
+
+
+def test_walk_is_depth_first_in_source_order():
+    src = '{"a": [1, 2], "b": 3}'
+    tree = _parse(json_parser.parse_json, src)
+    assert [n.text() for n in walk(tree)] == [
+        src, src, '"a": [1, 2]', '"a"', '[1, 2]', '1', '2', '"b": 3', '"b"', '3',
+    ]
+
+
+def test_select_matches_descendants_by_name_path():
+    src = '{"a": 2, "b": [1, 2, 2], "c": {"d": null}}'
+    tree = _parse(json_parser.parse_json, src)
+    assert [n.text() for n in select(tree, "string")] == ['"a"', '"b"', '"c"', '"d"']
+    assert [n.text() for n in select(tree, "object", "object", "string")] == ['"d"']
+    assert [n.text() for n in select(tree, "list", "a JSON value")] == ["1", "2", "2"]
+    # a path step is a descendant match, so it does not need to be a child
+    assert [n.text() for n in select(tree, "object", "a JSON value")] == [
+        "2", "[1, 2, 2]", "1", "2", "2", '{"d": null}', "null"]
+
+
+def test_select_matches_any_of_a_nodes_names_and_excludes_the_start():
+    src = '[1]'
+    tree = _parse(json_parser.parse_json, src)
+    lst = select(tree, "list")[0]
+    assert lst.names == ("list", "a JSON value")
+    assert select(tree, "a JSON value")[0] is lst
+    assert select(lst, "list") == []           # descendants only, like XPath's .//
+
+
+def test_select_does_not_repeat_a_node_reachable_two_ways():
+    src = '{"a": {"b": 1}}'
+    tree = _parse(json_parser.parse_json, src)
+    # The inner object is a descendant of both "object" matches.
+    assert [n.text() for n in select(tree, "object", "member")] == ['"a": {"b": 1}', '"b": 1']
+
+
+# -- the tasks the tree is for ---------------------------------------------
+
+def test_json_edit_by_span_without_touching_the_grammar():
+    src = '{"a": 2, "b": [1, 2, 2], "c": {"d": null}}'
+    tree = _parse(json_parser.parse_json, src)
+    members = {force(k): v for k, v in map(children, select(tree, "member"))}
+    two = children(members["b"])[1]
+    assert two.text() == "2" and two.span == (18, 19)
+    assert src[:two.span[0]] + "9" + src[two.span[1]:] == '{"a": 2, "b": [1, 9, 2], "c": {"d": null}}'
+    assert force(tree) == {"a": 2.0, "b": [1.0, 2.0, 2.0], "c": {"d": None}}
+
+
+def test_markdown_bold_spans_skip_the_one_inside_code():
+    text = "Some **bold** and *italic* text, with `**bold**` as code and **bold** again."
+    tree = _parse(md.parse_inline, text)
+    bolds = select(tree, "bold span")
+    assert [b.span for b in bolds] == [(5, 13), (61, 69)]
+    last = bolds[-1]
+    assert text[:last.span[0]] + "**strong**" + text[last.span[1]:] == \
+        "Some **bold** and *italic* text, with `**bold**` as code and **strong** again."
+    assert force(tree)[-2] == md.Bold([md.Text("bold")])

@@ -77,7 +77,7 @@ json_value = lazy(make_json_value)
 json_list = label("list", adapt(lambda t: t[1].slice(),
                   chain(tok(literal("[")), sepby(json_value, tok(literal(","))), tok(literal("]")))))
 
-json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, tok(literal(":")), json_value))
+json_object_kv = label("member", adapt(lambda kv: (kv[0], kv[2]), chain(json_string, tok(literal(":")), json_value)))
 json_object = label("object", adapt(lambda t: dict(t[1].slice()),
                     chain(tok(literal("{")), sepby(json_object_kv, tok(literal(","))), tok(literal("}")))))
 
