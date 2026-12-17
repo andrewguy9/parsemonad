@@ -69,6 +69,9 @@ pip install -e ".[dev]"
 pytest
 ```
 
+Changes between releases, and what to adjust when upgrading, are in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## How it works
 
 That trace isn't bolted on after the fact — it falls out of how the
