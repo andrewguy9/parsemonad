@@ -604,6 +604,33 @@ and `zero_or_more` without a special case, which is the same argument
 the first design note makes for `made_progress` over a `backtrackable`
 flag. `until`, which was built the flag way, is deprecated (see above).
 
+### Where the ideas come from
+
+The library descends from one paper, but not every idea in it does, and
+the newer ones lean on other traditions. This is the map.
+
+| Idea in `parsemonad` | Lines up with | What differs |
+|---|---|---|
+| The combinator vocabulary: `chain`, `either`, `zero_or_more`, `one_or_more`, `sepby1`, `chainl1`, `chainr1`, `between` | Hutton & Meijer, ["Monadic Parser Combinators"](https://www.cs.nott.ac.uk/~pszgmh/monparsing.pdf) (1996), and Hutton's ["Monadic Parsing in Haskell"](https://www.cs.tufts.edu/~nr/cs257/archive/graham-hutton/monadic-parsing-jfp.pdf) (1998) | Written as the paper writes them, over `chain` and `zero_or_more`, but on a `Position` rather than the paper's list-of-results model. |
+| `get_context` / `with_context`, the reader monad | The paper's offside rule, section 8, "the parameterised state-reader monad": an environment the parser reads but does not thread | Same idea, used for the same kind of thing (layout, indentation). |
+| `made_progress`: commitment decided by whether a branch consumed input | Leijen & Meijer, ["Parsec: Direct Style Monadic Parser Combinators for the Real World"](https://www.cs.tufts.edu/~nr/cs257/archive/daan-leijen/parsec.pdf) (2001), whose results are tagged `Consumed` or `Empty` | Parsec carries the fact as a tag on every result; here it is computed at each decision point by comparing two Positions that are always available. Hutton & Meijer's choice operator has no such notion: it concatenates both alternatives' results. |
+| The `Store` / `Position` split: one input object per parse, cursors compared by identity | Own. The nearest kin is Parsec's and Megaparsec's parser state, which pairs the remaining input with a source position | Those keep the remaining input in the state; here the input is never resliced, and the Store exists to give the comparison in `made_progress` something to be relative to. |
+| Lazy `adapt`: the parse result is a `Node` tree with spans, and `force` is the fold that builds values | Lossless concrete syntax trees: Roslyn's [red-green trees](https://ericlippert.com/2012/06/08/red-green-trees/) and rust-analyzer's [rowan](https://rust-lang.github.io/rust-analyzer/syntax/index.html), where the full-fidelity tree is primary and the typed view is derived | Hutton & Meijer build values eagerly through `return` and bind, and nothing remembers where a value came from. Here the builders are the typed view, deferred. |
+| Labelled rules as the navigation vocabulary: `children`, `walk`, `select` | tree-sitter's named nodes, where only rules the grammar names appear in the tree a consumer walks | Here the same `label` names an error frame and a tree node, so the names that explain a failure are the names you navigate by. |
+| Staged grammars: a parser over a list of an earlier grammar's `Node`s, matched by `kind` | Parsec being polymorphic over its token stream, so a parser can run over a lexer's tokens as readily as over characters | Hutton & Meijer argue the opposite in section 7, that `token` and `junk` make a separate lexer unnecessary. Both are available here; `examples/json_parser.py` is the one-grammar way and `examples/lexer_parser.py` the staged way. |
+| `reparse` in place: an inner grammar run over a window of the same input, `Position.end`, Nodes in the outer coordinates | [tree-sitter-markdown](https://github.com/tree-sitter-grammars/tree-sitter-markdown), which is two grammars, block and inline, the inline one run over included ranges of the same file | Arrived at from the other direction, as a combinator rather than a parser API. The markdown example was built this way, then rewritten as one grammar once it was clear the tree came out the same. |
+| Re-basing an inner stage's errors when it ran over a fresh Store | Megaparsec's `region` combinator (since 5.3.0), which rewrites the errors a wrapped parser raises | Here the rewrite is a position map (`locate`), defaulted for a list of Nodes to the token the error happened on. |
+| Whitespace skipped around a token and excluded from its span (`tok`) | The convention in [pest](https://pest.rs) and [chumsky](https://github.com/zesterer/chumsky): padding belongs to the rule outside, the span to the rule inside | Only a convention here; the paper's `token` combinator skips trailing junk and gives it no span, because it has no spans. |
+
+So the lineage is: the vocabulary and the reader monad from Hutton &
+Meijer; the commitment rule from Parsec's semantics, by a different
+mechanism; the Store and Position split our own; and the parse tree and
+staging closer to the lossless-tree and tree-sitter traditions than to
+anything in the monadic parsing papers, which build values eagerly and
+parse in one pass. The one idea that runs through all of it is the
+first design note's: read a fact off what the parse already has, a
+Position, a span, a label, rather than carry it by hand.
+
 ## License
 
 MIT
