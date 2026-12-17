@@ -66,6 +66,9 @@ def uncurry(f):
 ####################
 # ParseMonad Types #
 ####################
+
+# TODO Do we want to have two Tuple[int, int] types which are doing similar jobs?
+
 # An absolute offset range [lo, hi) into whatever backing sequence a
 # Bounded* view shares. Every Bounded* type stores absolute start/end
 # against one shared backing string/list, so a primitive can always report
@@ -85,6 +88,10 @@ Span = Tuple[int, int]
 
 class ParseError(Exception):
     """
+    Exception which represents an error in parsing. Since paresrs are 
+    recursive in nature, as we propogate information up the parse stack 
+    by creating new ParseErrors with cause attached.
+    
     `cause`, when present, is the more specific error this one wraps —
     innermost/most-specific error at the bottom of the chain, following the
     same direction as Python's `raise X from Y`. Combinators that add their
@@ -183,37 +190,78 @@ BXS = TypeVar("BXS", bound=Sized)
 
 class Store(Generic[BXS]):
     """
-    The backing sequence a parse runs over -- a raw str/list, never
-    resliced -- and where it sits among the inputs of a staged parse.
-    Every Position produced during a parse holds a reference to the same
-    Store instance; that shared identity is what makes two Positions
-    comparable at all (see Position.__eq__). A plain parse has one Store,
-    constructed once at the entry point (see start_of).
+    Store provides parsers an abstraction for parsing across 
+    multiple `slices` of data. Store gives us a coordiate system
+    so that the individual slices can be viewed as a combined whole
+    without complicating the individual parsers. 
+    
+    Store provides for coordinates to be mapped relative
+    to the combined data, or the individual slices for data providence 
+    and error reporting.
+    
+    Every Position produced during a parse which holds a reference to
+    the same Store instance makes the coordinates comparable even if 
+    the underlying data was broken up into multiple physical slices
+    (see Position.__eq__). 
 
-    A staged parse has one Store per stage. `reparse` makes the next
-    stage's Store from the value the stage before it produced, and
-    records the stage before it as `parent`, so from any Store the chain
-    of inputs leads back to the original. Each Store also carries the
-    source map from its own offsets to its parent's: `pieces`, a list of
-    `(lo, hi, parent_lo, parent_hi)`, one per run of this input that came
-    from one range of the parent's. The root's map is the identity. A
-    window of the parent is one piece; a projection that dropped prefixes
-    is several; a token list has one piece per token, each a run of
-    length 1 standing for the token's whole source range. `to_parent`
-    and `to_child` are the two directions of that map.
+    In the simple case where the whole data is in one string, then 
+    a store has just a single slce and the coordinates are the same 
+    between the slice and the store.
+    
+    ```
+    str1
+    0123456 <- store offsets
+    0123456 <- slice offsets
+    1+(2*3)
+    ```
+    The open paren is at index 2 and the closed at index 6. We can 
+    compare these offsets, and put them in a span. 
 
-    Coordinates are relative to a Store, and a Store belongs to a
-    *universe*: the Store whose coordinates its own translate into. A
-    window or a projection of the parent is in the parent's universe,
-    because every offset in it is some offset of the parent's text. A
-    Store `reparse` was handed by `derive` is a new universe -- a file
-    pulled in by an include directive, say -- whose offsets mean nothing
-    in the parent's text, and whose `pieces` record only where the whole
-    of it came from. `name` is descriptive only (a file name, for
-    `origins` and `format_error` to report; they say `input` without
-    one) and may be given to any Store. `source_segments` translates a
-    Node's span up to its universe; `origins` goes on through each
-    enclosing universe.
+    Now say we have a store where the data is split across two physical 
+    strings.
+    
+    ```
+    str1    str2
+    0123    012
+    1+(2    *3)
+    ```
+
+    If the input data is logicall flat but split across strings, a
+    store can use multiple slices and provide logical coordinates over that space.
+    
+    ```
+    str1    str2
+    0123    456 <- store offests
+    0123    012 <- local offests
+    1+(2    *3)
+    ```
+
+    When nesting parsers, its often easier to write rules which only 
+    have to think about their container. For instance, inside quotes.
+    `reparse` builds a contained Store from the value the stage before
+    it, and records the stage before it as `parent`.
+
+    ```
+    0123456
+    1+(2*3)
+    ------- -> store1
+       ---  -> store2
+    ```
+
+    Store2 is a subset of Store1 and its offests internally are `0-2`.
+    and we can convert those back to the global offsets `3-5`.
+
+    A `reparse` may also introduce a store which is not a child of 
+    the parent. For instance: in the `c` programming language, an 
+    `include<file>` directive inserts a different file into the middle
+    of a parse. Errors reported when parsing these inserted files
+    should be attributed back to the original file, so we must track
+    where a given span came from origionally. We say that each input
+    source is a "universe". Each store has a universe and coordinates
+    within a universe are comparable. Coordinates across universe
+    boundaries are not. `source_segments` translates a
+    Node's span up to its universe `origins` goes on through each
+    enclosing universe when reporting providence.
     """
     def __init__(self, data: BXS, parent: Optional['Store'] = None,
                  pieces: Optional[List[Tuple[int, int, int, int]]] = None,
