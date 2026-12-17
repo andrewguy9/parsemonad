@@ -247,64 +247,68 @@ node, and returns containers unchanged when nothing inside them was a
 node, so forcing a tree twice is free and forcing a tree with no adapts
 in it is the identity.
 
-A grammar with two stages, where one parse's output is another's input,
-keeps both in the tree if the second stage is written as a rule rather
-than called inside a builder: `reparse(derive, inner, parser)` runs
-`parser`, derives the next stage's text from its value, runs `inner`
-over that, and places `inner`'s Nodes under `parser`'s. The classic
-case is a lexer feeding a parser, and `examples/lexer_parser.py` is
-that: an S-expression lexer over `str` whose tokens are labelled Nodes,
-and a parser over the list of those Nodes, so a parsed list's leaves
-are the lexer's tokens and its span is a range of token indices that
-the tokens themselves map back to the file.
+**Two grammars, one tree.** Some input is one language inside another:
+a lexer's tokens inside a file, a Markdown document inside the `> `
+lines of a block quote, a header inside the file that `#include`s it.
+`reparse(derive, inner, parser)` runs the outer grammar, hands what it
+found to `derive`, which returns the inner grammar's input, and runs
+`inner` over that input from offset 0, as if it were the whole world.
+Written as a rule rather than as a call inside a builder, the inner
+grammar's Nodes hang under the outer rule's in the tree, are found by
+`children`/`select`, and are forced with the rest. `examples/lexer_parser.py`
+is a lexer feeding a parser this way; `examples/markdown_ast.py` parses
+block quotes this way, collecting the `> ` lines, dropping the prefixes
+with `project`, and running the ordinary block grammar over the result,
+so nothing in that grammar knows it is inside a quote. Only content
+that is not a contiguous range of the file needs this; a header or a
+paragraph is parsed where it lies.
 
-The inner grammar always runs over a fresh Store from offset 0, as if
-its input were the whole world. Each Store carries the source map back
-to its parent, so relative offsets inside a stage and absolute offsets
-in the file are two readings of the same Node: `node.span` is the one,
-`source_span(node)` the other, and `source_segments(node)` the list of
-file ranges when a Node's text crossed something the stage dropped.
-Coordinates are relative to a Store, and a Store belongs to a universe.
-A window, a projection or a token list is in its parent's universe,
-because its offsets translate into the parent's text. A Store that
-`derive` returns is a new universe: an included file,
-whose offsets are its own and whose only relation to the parent is the
-directive it came from. `origins(node)` reports a Node universe by
-universe, the way a compiler says "in file included from".
+**Coordinates.** A Node's `span` is relative to its `store`, the input
+its rule ran over, so a Node inside a quote has offsets into the
+prefix-free text. Every Store made by `reparse` carries the source map
+back to its parent, `pieces`, built from what `derive` returned: one
+run for a window of earlier input, one run per view for a `project`,
+one per token for a list of Nodes. So relative and absolute are two
+readings of one Node, and nothing is stored twice:
 
-Errors work the same way. A `ParseError` carries the Store its offset
-is into, as a Node carries the Store its span is into, and an error
-from an inner stage is never rewritten on the way out: `source_span`,
-`origins` and `format_error` place it through the same maps when asked,
-and `made_progress` maps it into the Store it is being compared in. A
-failure in an included file is a committed failure for `either`, since
-the branch consumed the directive to get there, and `format_error`
-shows it in the header's text with an `included from` line. The
-map comes from what `derive` returns. A view of an earlier input (a
-regex group, a token's text) is one piece. A `project(views)` of
-several views is one piece per view: that is how `examples/markdown_ast.py`
-parses a block quote, by collecting the `> ` lines, projecting their
-content with the prefixes dropped, and running the whole block grammar
-over the projection, so nothing in that grammar knows it is inside a
-quote and a bold span that crosses two quoted lines maps to two ranges
-of the file. A list of Nodes is one piece per token. Only a block of
-content that is not a contiguous range of the file needs a projection;
-a header or a paragraph is parsed where it lies.
+```python
+tree, _ = parse_document(start_of(doc)).get_tree()
+bold = select(select(tree, "blockquote")[0], "bold span")[0]
+bold.span              # (9, 22)        in the quote's text
+bold.text()            # '**bold\nspan**'
+source_segments(bold)  # [(221, 228), (230, 236)]   the runs of the file it came from
+source_span(bold)      # (221, 236)                 their hull, with the dropped "> " inside it
+```
 
-Staging is a choice, not a requirement. The markdown example is one
-grammar over the file, block rules and inline rules together, and its
-tree has the same shape and the same file spans a staged version would
-give: `select(tree, "paragraph")[-1]` is a Node over the paragraph's
-characters, its `bold span` and `text` children are over theirs. A
-paragraph's line breaks are in the tree as newlines, and the `Text`
-builder turns them into spaces: the tree keeps what the file says, the
-value gets the convenience.
+`source_segments` is the shape an editor or a provenance tool wants: a
+list of `(lo, hi)` ranges of the original, which together are exactly
+the Node's text, and which an edit to that Node writes back to without
+touching the bytes between them. For a Node over the file itself the
+list has one entry and is its span.
 
-Everything built on top of a span — turning an edit to a node into a
-patch on the original, tracking it through later edits — is
-deliberately left to the caller. `parsemonad`'s job ends
-at producing a tree that knows where it came from, in the coordinates
-of whatever it parsed.
+**Universes.** A Store whose offsets translate into its parent's is in
+the parent's *universe*; the file is the universe of its windows,
+projections and token lists. A Store that `derive` hands over whole,
+`Store(text, name="util.h")` for an included file, is a universe of
+its own: its offsets are its own, and all that is recorded is which
+range of the outer input brought it in. `source_segments` stops at the
+universe by default and `origins(node)` goes on through each enclosing
+one, innermost first, the way a compiler says "in file included from".
+
+**Errors are placed the same way.** A `ParseError` carries the Store its
+offset is into, as a Node carries the Store its span is into, and an
+error from an inner grammar is never rewritten on the way out:
+`source_span`, `origins` and `format_error` place it through the same
+maps when asked, and `made_progress` maps it into the Store it is being
+compared in. A failure in an included file formats against the header's
+text with an `included from` line, and counts as a committed failure
+for `either`, since the branch consumed the directive to get there.
+
+Everything built on top of a span -- turning an edit to a node into a
+patch on the original, tracking it through later edits -- is
+deliberately left to the caller. `parsemonad`'s job ends at producing a
+tree that knows where it came from, in the coordinates of whatever it
+parsed, and at saying how those coordinates relate to the original.
 
 ## API
 
