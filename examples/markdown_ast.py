@@ -1,7 +1,7 @@
 """
 # Markdown to AST Example
-An example Abstract Syntax Tree (AST) parser example featuring a 
-deliberately small subset of CommonMark:
+
+A parser for a deliberately small subset of CommonMark:
 
 * headers
 * paragraphs
@@ -9,43 +9,54 @@ deliberately small subset of CommonMark:
 * block quotes
 * inline spans (bold, italic, code, links)
 
-This example converts a markdown document into a tree of dataclass
-nodes.
+Unlike calculator.py, which parses straight into an executable thunk,
+this example builds a real tree of dataclass nodes -- the shape most
+people mean by "parse this into an AST." It is one grammar over the
+file, and because every rule is `adapt`ed and labelled, the parse is
+also a tree of Nodes, every one with its place in the file;
+`parse_markdown` is `get_value` over that tree. Run this file to see
+both.
 
-## Example Rules:
+## Example rules
 
 ### Header
-A header begins with a series of `#` characters followed by a space. 
-The headers title is inline content to the end of the line.
 
-### bulleted lists
+A header begins with a run of `#` characters followed by a space. The
+header's title is inline content to the end of the line.
 
-A bullet item is its marker "* ", then inline content and an optional 
-nested list which has a longer indent.
+### Bullet lists
 
-### paragraph
-a paragraph is inline content in which a newline followed by a line 
-that continues the paragraph is a soft break. So the inline grammar 
-knows what ends a paragraph (a blank line, a header, a bullet). 
-That knowledge is in one regex, `PARA_TEXT`, and stated once more
-where a paragraph begins.
+A bullet item is its marker, `- ` or `* `, then inline content, then
+an optional nested list indented deeper. Nesting at both layers -- a
+list item holding a list, a bold span holding an italic one -- goes
+through `lazy`, for the same reason `lazy` is used everywhere else in
+this library: the rule isn't fully built yet at the point it needs to
+refer to itself.
+
+### Paragraph
+
+A paragraph is inline content in which a newline followed by a line
+that continues the paragraph is a soft break. So the inline grammar
+knows what ends a paragraph (a blank line, a header, a bullet, a
+quote). That knowledge is in one regex, `PARA_TEXT`, and stated once
+more where a paragraph begins.
 
 ### Block quotes
 
-The block quote parse rule makes use of sub-parsing.
-Block quotes are the one block of lines which all begin with the prefix
-`> `. Between the prefixes is a document in its own right with headers, 
-lists, more quotes, etc. 
+A block quote is a run of lines that all begin with the prefix `> `.
+Between the prefixes is a document in its own right: headers, lists,
+more quotes. It is the one block whose content is not a contiguous
+range of the file, because the prefixes sit in the middle of it.
 
-Making a 2nd collection of parse rules which handle the `> ` prefix is 
-unreasonable, so the block quote rule uses the `reparse` pattern.
-It collects the lines in the block, then projects their content with
-`project`, which drops the `> ` prefixes. Project keeps the source map,
-and runs the whole block grammar over that projection from offset 0. 
-Nothing in the block grammar knows it is inside a quote. 
-`source_segments` on any Node inside gives the ranges
-of the file it came from, with the prefixes skipped. All of the math
-to map back to the offsets in the outer file are calculated automatically.
+Writing a second set of rules that know about the `> ` prefix would
+be unreasonable, so the quote rule uses `reparse`. It collects the
+lines of the block, then projects their content with `project`, which
+drops the prefixes and keeps the source map; `reparse` runs the whole
+block grammar over that projection from offset 0. Nothing in the
+block grammar knows it is inside a quote. `source_segments` on any
+Node inside gives the ranges of the file it came from, with the
+prefixes skipped, and all of the arithmetic to map back to the outer
+file's offsets is done by the library.
 
 ## Limitations and bugs
 

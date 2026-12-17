@@ -88,10 +88,10 @@ Span = Tuple[int, int]
 
 class ParseError(Exception):
     """
-    Exception which represents an error in parsing. Since paresrs are 
-    recursive in nature, as we propogate information up the parse stack 
-    by creating new ParseErrors with cause attached.
-    
+    A failure to parse. Parsers are recursive, so a failure comes up the
+    parse stack as a chain of ParseErrors, each wrapping the one below
+    it as `cause`.
+
     `cause`, when present, is the more specific error this one wraps —
     innermost/most-specific error at the bottom of the chain, following the
     same direction as Python's `raise X from Y`. Combinators that add their
@@ -190,83 +190,79 @@ BXS = TypeVar("BXS", bound=Sized)
 
 class Store(Generic[BXS]):
     """
-    Store provides parsers an abstraction for parsing across 
-    multiple `slices` of data. Store gives us a coordiate system
-    so that the individual slices can be viewed as a combined whole
-    without complicating the individual parsers. 
-    
-    Store provides for coordinates to be mapped relative
-    to the combined data, or the individual slices for data providence 
-    and error reporting.
-    
-    Every Position produced during a parse which holds a reference to
-    the same Store instance makes the coordinates comparable even if 
-    the underlying data was broken up into multiple physical slices
-    (see Position.__eq__). 
+    A Store is one input a parse runs over -- a single `str` or `list`,
+    never resliced -- together with a coordinate system for it. Every
+    Position in a parse holds a reference to the same Store instance,
+    and that shared identity is what makes two Positions comparable at
+    all (see Position.__eq__). A plain parse has one Store, made once
+    at the entry point by `start_of`.
 
-    In the simple case where the whole data is in one string, then 
-    a store has just a single slce and the coordinates are the same 
-    between the slice and the store.
-    
+    In the simple case the whole input is one string, and Store offsets
+    are just offsets into it:
+
     ```
-    str1
-    0123456 <- store offsets
-    0123456 <- slice offsets
+    0123456 <- offsets
     1+(2*3)
     ```
-    The open paren is at index 2 and the closed at index 6. We can 
-    compare these offsets, and put them in a span. 
 
-    Now say we have a store where the data is split across two physical 
-    strings.
-    
-    ```
-    str1    str2
-    0123    012
-    1+(2    *3)
-    ```
+    The open paren is at 2 and the close at 6; the two offsets compare,
+    and `(2, 7)` is a span.
 
-    If the input data is logicall flat but split across strings, a
-    store can use multiple slices and provide logical coordinates over that space.
-    
-    ```
-    str1    str2
-    0123    456 <- store offests
-    0123    012 <- local offests
-    1+(2    *3)
-    ```
-
-    When nesting parsers, its often easier to write rules which only 
-    have to think about their container. For instance, inside quotes.
-    `reparse` builds a contained Store from the value the stage before
-    it, and records the stage before it as `parent`.
+    A staged parse has one Store per stage. When nesting parsers it is
+    easier to write rules that only have to think about their own
+    container -- the inside of a pair of quotes, say -- so `reparse`
+    builds a new Store for the next stage from the value the stage
+    before it produced, and records the stage before it as `parent`.
+    The new Store's data is a new contiguous sequence (a regex needs
+    one), its offsets start at 0, and `pieces` is the source map back:
+    a list of `(lo, hi, parent_lo, parent_hi)`, one per run of this
+    input that came from one range of the parent's. The root's map is
+    the identity. A window of the parent is one piece:
 
     ```
     0123456
     1+(2*3)
-    ------- -> store1
-       ---  -> store2
+    ------- -> store1 (the file)
+       ---  -> store2 (the window), offsets 0:3, pieces [(0, 3, 3, 6)]
     ```
 
-    Store2 is a subset of Store1 and its offests internally are `0-2`.
-    and we can convert those back to the global offsets `3-5`.
+    Store2's offsets `0:3` convert back to store1's `3:6` and forward
+    again; `to_parent` and `to_child` are the two directions, and
+    `segments` maps a whole span. A projection that dropped something is
+    several pieces -- the content of a block quote with its `> ` prefixes
+    gone is a new string, and each run of it came from one range of the
+    file:
 
-    A `reparse` may also introduce a store which is not a child of 
-    the parent. For instance: in the `c` programming language, an 
-    `include<file>` directive inserts a different file into the middle
-    of a parse. Errors reported when parsing these inserted files
-    should be attributed back to the original file, so we must track
-    where a given span came from origionally. We say that each input
-    source is a "universe". Each store has a universe and coordinates
-    within a universe are comparable. 
-    
-    Here is a table to help you understand how to use coordinates.
-    * Same universe same store - comparable.
-    * Same universe different store - comparable when converted.
-    * Different universes - never comparable.
-    
-    `source_segments` translates a Node's span up to its universe 
-    `origins` goes on through each enclosing universe when reporting providence.
+    ```
+    file (store1):    > 1+(2\n> *3)\n
+                      0123456789012
+    quote (store2):   1+(2\n*3)\n          one new string, offsets 0:9
+    pieces:           [(0, 5, 2, 7), (5, 9, 9, 13)]
+    ```
+
+    A token list is one piece per token, each a run of length 1 standing
+    for the token's whole range in the text it was lexed from.
+
+    A `reparse` may also bring in input that is not any part of the
+    parent: in C, an `#include` directive inserts another file into the
+    middle of a parse. Such a Store is still a child -- `parent` is set,
+    and its one piece records the directive's range, so an error in the
+    header can be attributed back to the file that included it -- but
+    its offsets mean nothing in the parent's text. We say each such
+    input is a *universe*: a Store's `universe` is itself if it has no
+    parent, its parent's otherwise, except that `reparse` makes a Store
+    handed to it by `derive` a universe of its own. Coordinates:
+
+    * same universe, same Store: comparable as they are;
+    * same universe, different Stores: comparable once converted
+      through the pieces;
+    * different universes: never comparable.
+
+    `name` is descriptive only -- a file name, for `origins` and
+    `format_error` to report; they say `input` without one -- and may be
+    given to any Store. `source_segments` translates a Node's or an
+    error's span up to its universe; `origins` goes on through each
+    enclosing universe when reporting provenance.
     """
     def __init__(self, data: BXS, parent: Optional['Store'] = None,
                  pieces: Optional[List[Tuple[int, int, int, int]]] = None,
