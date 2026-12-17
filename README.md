@@ -47,12 +47,13 @@ Failed to parse JSON
 And a parse does not throw away the input on its way to the value. The
 builders you give `adapt` are not run during the parse: the result is a
 tree of `Node`s, one per rule, each holding its builder, the raw pieces
-the rule matched, and the exact range of input it consumed. `force()`
-runs the builders and gives you the value the grammar describes; until
-then the tree is there to be looked at. So every parser written with
-`parsemonad` is also a source map of its input, with no provenance code
-in the grammar at all — the JSON parser below can tell you which `2` in
-`[1, 2, 2]` a value came from, and let you edit that one in place (see
+the rule matched, and the exact range of input it consumed.
+`get_value()` runs the builders and gives you the value the grammar
+describes; `get_tree()` gives the tree itself, there to be looked at.
+So every parser written with `parsemonad` is also a source map of its
+input, with no provenance code in the grammar at all — the JSON parser
+below can tell you which `2` in `[1, 2, 2]` a value came from, and let
+you edit that one in place (see
 [The parse tree](#the-parse-tree-provenance-for-free)).
 
 ## Install
@@ -103,7 +104,7 @@ point, not threaded by hand through every wrapper.
   returns a `Node` that remembers `bld`, what `parser` matched, and the
   span of input that was. The raw result of a parse is therefore a
   concrete syntax tree mirroring the grammar, with a position at every
-  rule and nothing discarded; `force()` folds it into the value. The
+  rule and nothing discarded; `get_value()` folds it into the value. The
   same `label` names that frame an error name the nodes of that tree,
   so the vocabulary you navigate a parse by is the one you debug it by.
 
@@ -164,7 +165,7 @@ is *defined*, only by the time it's first *called*.
 
 ```python
 result = parse_json(start_of('{"a":1,"b":[1,2,3]}'))
-value, _ = result.force()
+value, _ = result.get_value()
 print(value)  # {'a': 1.0, 'b': [1.0, 2.0, 3.0]}
 
 result = parse_json(start_of("[1,2,]"))
@@ -199,14 +200,14 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 Nothing in `parse_json` above records positions, and no builder was
 written with provenance in mind. Yet the raw result of the parse is a
 tree that knows exactly where every value came from, because `adapt`
-defers the build. `get_value()` gives that tree; `force()` gives the
+defers the build. `get_tree()` gives that tree; `get_value()` gives the
 built value:
 
 ```python
 from parsemonad import children, force, select, start_of
 
 src = '{"a":2,"b":[1,2,2],"c":{"d":null}}'
-tree, _ = parse_json(start_of(src)).get_value()
+tree, _ = parse_json(start_of(src)).get_tree()
 
 # Which 2 is root["b"][1]?
 members = {force(k): v for k, v in map(children, select(tree, "member"))}
@@ -278,7 +279,7 @@ of whatever it parsed.
 | `Position(store, index)` | A cursor into a `Store` — `(store, index)`, comparable when two positions share a store. |
 | `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
 | `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
-| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(raw tree, remaining)`, `.force()` gives `(built value, remaining)`. |
+| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(built value, remaining)`; `.get_tree()` gives `(raw tree, remaining)`, the Node tree with every build still deferred. |
 | `made_progress(start, err)` | True if `err` reflects real progress past `start` — the position comparison `either`/`zero_or_more`/`optional` use to decide whether to swallow a failure or propagate it. |
 | `offset_of(position)` | The absolute `(start, end)` offset for a `Position`. |
 | `offset_to_location(bounded_string, index)` | Converts an absolute index into a 1-indexed `(line, column)` pair, for presenting an error to a person. |
@@ -287,7 +288,7 @@ of whatever it parsed.
 
 | Name | Description |
 |---|---|
-| `Node` | What `adapt` returns: `.bld`, `.value` (the raw pieces the rule matched, which may hold Nodes), `.span` (the `(start, end)` range of input consumed), `.store`, `.names` (the labels on this rule, innermost first) and `.name` (the innermost). `.text()` is the consumed input; `.force()` builds. |
+| `Node` | What `adapt` returns: `.bld`, `.value` (the raw pieces the rule matched, which may hold Nodes), `.span` (the `(start, end)` range of input consumed), `.store`, `.names` (the labels on this rule, innermost first) and `.name` (the innermost). `.text()` is the consumed input; `force(node)` builds. |
 | `Span` | `Tuple[int, int]`: a `Node.span`. The same shape as an error's offset but a different thing: a genuine extent of input, `(i, i)` for a rule that consumed nothing. |
 | `force(x)` | Performs every deferred build in `x`, children first, caching on each Node; tuples, arrays and dicts are rebuilt around their forced contents only if something inside changed. |
 | `children(node)` | The labelled Nodes directly below `node`, in source order, looking through unlabelled Nodes. |
@@ -364,7 +365,7 @@ addop = either(
 )
 expr = chainl1(nat, addop)
 
-expr(start_of("1-2-3")).force()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
+expr(start_of("1-2-3")).get_value()[0]  # -4, i.e. (1-2)-3, not 1-(2-3)
 ```
 
 An operator matching but its required operand failing — `"1+2+x"` — is a
@@ -394,7 +395,7 @@ def token(skip, parser):
 ws = regex(re.compile(r"\s*"))
 number = token(ws, regex(re.compile(r"\d+")))  # skips trailing whitespace
 
-number(start_of("42   rest")).force()  # (BoundedString("42"), Position at index 5)
+number(start_of("42   rest")).get_value()  # (BoundedString("42"), Position at index 5)
 ```
 
 `skip` is just another parser — pass a whitespace/comment parser for a

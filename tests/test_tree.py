@@ -19,7 +19,7 @@ import markdown_ast as md
 def _parse(parser, text):
     r = parser(start_of(text))
     assert not r.is_error(), r.get_error()
-    return r.get_value()[0]
+    return r.get_tree()[0]
 
 
 # -- Node itself -----------------------------------------------------------

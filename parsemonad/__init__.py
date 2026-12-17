@@ -139,14 +139,18 @@ class ParseResult(Generic[A, XS]):
         if self.is_error():
             return self.v  # type: ignore
         raise ValueError("Not an error")
-    def get_value(self) -> Tuple[A, 'Position[XS]']:
-        """The raw value and the remaining Position. The raw value of a parse that used `adapt` is a tree of Nodes: see `force`."""
+    def get_tree(self) -> Tuple[A, 'Position[XS]']:
+        """
+        The raw value and the remaining Position. The raw value of a parse
+        that used `adapt` is a tree of Nodes, every build still deferred:
+        see `force`, `children` and `select`.
+        """
         if self.is_success():
             return self.v, self.remaining  # type: ignore
         raise ValueError("Not a success")
-    def force(self) -> Tuple[Any, 'Position[XS]']:
-        """The built value and the remaining Position: `get_value` with every deferred build performed."""
-        v, remaining = self.get_value()
+    def get_value(self) -> Tuple[Any, 'Position[XS]']:
+        """The built value and the remaining Position: `get_tree` with every deferred build performed."""
+        v, remaining = self.get_tree()
         return force(v), remaining
     def __repr__(self) -> str:
         if self.is_success():
@@ -323,7 +327,7 @@ def regex(pat: re.Pattern,
         result = match_parser(p)
         if result.is_error():
             return ParseResult(result.get_error(), p)
-        m, remaining = result.get_value()
+        m, remaining = result.get_tree()
         start, end = m.span(group)
         return ParseResult(BoundedString(p.store.data, start, end), remaining)
     return parses_regex
@@ -577,7 +581,7 @@ def chain(
             result = parser(current)
             if result.is_error():
                 return ParseResult(result.get_error(), p)
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             results.append(value)
             current = remaining
         combined = tuple(results)
@@ -721,7 +725,7 @@ def entire(
             result = parser(p)
             if result.is_error():
                 return ParseResult(result.get_error(), p)
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             if remaining.remaining_len() != 0:
                 # Every Position has a real absolute offset via offset_of,
                 # so entire() doesn't need a relative-to-remainder
@@ -789,7 +793,7 @@ def reparse(
         result = parser(p)
         if result.is_error():
             return result
-        value, remaining = result.get_value()
+        value, remaining = result.get_tree()
         derived = derive(value)
         inner_result = inner(start_of(derived))
         if inner_result.is_error():
@@ -799,7 +803,7 @@ def reparse(
             else:
                 rebased = _rebase_error(err, lambda i: locate(derived, i), len(p.store), annotate=False)
             return ParseResult(rebased, p)
-        inner_value, _ = inner_result.get_value()
+        inner_value, _ = inner_result.get_tree()
         return ParseResult((value, inner_value), remaining)
     return parses_reparse
 
@@ -857,7 +861,7 @@ def zero_or_more(
                 if made_progress(current, err):
                     return ParseResult(err, p)
                 break
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             if remaining == current:
                 # Parser matched but didn't consume anything. Position
                 # defines __eq__ (same Store, same index), so this is a
@@ -893,7 +897,7 @@ def one_or_more(
         result = pzom(p)
         if result.is_error():
             return result # a failure with real progress from zero_or_more; propagate as-is.
-        value, remaining = result.get_value()
+        value, remaining = result.get_tree()
         if len(value) == 0:
             return ParseResult(ParseError("Expected one or more matches, got zero.", offset_of(p)), p)
         return ParseResult(value, remaining)
@@ -1084,7 +1088,7 @@ def adapt(
         result = parser(p)
         if result.is_error():
             return ParseResult(result.get_error(), p)
-        value, remaining = result.get_value()
+        value, remaining = result.get_tree()
         return ParseResult(Node(bld, value, (p.index, remaining.index), p.store), remaining)
     return parses_adapt
 
@@ -1127,7 +1131,7 @@ def label(
             cause = None if child.generic else child
             wrapped = ParseError(f"Failed to parse {name}", offset_of(p), cause=cause)
             return ParseResult(wrapped, p)
-        value, remaining = result.get_value()
+        value, remaining = result.get_tree()
         if isinstance(value, Node):
             value.names = value.names + (name,)
             return result
@@ -1238,11 +1242,11 @@ def until(
                 sep_result = separator_parser(current)
                 if sep_result.is_error():
                     return ParseResult(sep_result.get_error(), p)
-                _, current = sep_result.get_value()
+                _, current = sep_result.get_tree()
             elem_result = element_parser(current)
             if elem_result.is_error():
                 return ParseResult(elem_result.get_error(), p)
-            value, remaining = elem_result.get_value()
+            value, remaining = elem_result.get_tree()
             if separator_parser is None and remaining == current:
                 # No separator to force progress, and the element matched
                 # without consuming anything: without this guard, the loop
@@ -1295,7 +1299,7 @@ def many_till(
         while True:
             end_result = end_parser(current)
             if end_result.is_success():
-                end_value, remaining = end_result.get_value()
+                end_value, remaining = end_result.get_tree()
                 return ParseResult((BoundedArray(results), end_value), remaining)
             end_err = end_result.get_error()
             if made_progress(current, end_err):
@@ -1303,7 +1307,7 @@ def many_till(
             elem_result = element_parser(current)
             if elem_result.is_error():
                 return ParseResult(elem_result.get_error(), p)
-            value, remaining = elem_result.get_value()
+            value, remaining = elem_result.get_tree()
             if remaining == current:
                 return ParseResult(ParseError("Made no progress before end of input", offset_of(current)), p)
             results.append(value)
@@ -1343,7 +1347,7 @@ def sepby1(
         result = both(p)
         if result.is_error():
             return result
-        (first, more), remaining = result.get_value()
+        (first, more), remaining = result.get_tree()
         return ParseResult(BoundedArray([first] + [e for _, e in more.slice()]), remaining)
     return parses_sepby1
 
@@ -1532,7 +1536,7 @@ def format_result(parser: Callable[[Position[str]], ParseResult[A, str]], source
     """
     result = parser(start_of(source))
     if result.is_success():
-        value, _ = result.force()
+        value, _ = result.get_value()
         return repr(value)
     return format_error(result.get_error(), source)
 

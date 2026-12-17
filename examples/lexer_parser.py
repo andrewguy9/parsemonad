@@ -70,7 +70,7 @@ def tokens_of(source: str) -> List[Node]:
     """The lexer on its own: every token Node, whitespace and comments included."""
     result = lex(start_of(source))
     assert not result.is_error(), result.get_error()
-    return result.get_value()[0].slice()
+    return result.get_tree()[0].slice()
 
 
 ##########
@@ -131,7 +131,7 @@ def parse(source: str) -> List[Sexpr]:
     """Lex and parse `source` into a list of S-expressions."""
     result = parse_program(start_of(source))
     assert not result.is_error(), result.get_error()
-    return result.force()[0]
+    return result.get_value()[0]
 
 
 def source_span(node: Node, tokens: List[Node]):
@@ -154,7 +154,7 @@ if __name__ == "__main__":
     print("tokens:", [(t.name, t.text()) for t in tokens_of(src) if t.name != "space"])
     print("parsed:", parse(src))
 
-    tree, _ = parse_program(start_of(src)).get_value()
+    tree, _ = parse_program(start_of(src)).get_tree()
     # The parser's Store is the list the hand-off made; every parser Node shares it.
     tokens = select(tree, "list")[0].store.data
     print()

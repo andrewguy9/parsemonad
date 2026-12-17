@@ -20,7 +20,7 @@ def test_literal():
     test1_str = start_of("hello world, how are you?")
     result1 = parse_exact_hello(test1_str)
     assert result1.is_success()
-    value1, remaining1 = result1.force()
+    value1, remaining1 = result1.get_value()
     assert value1.slice() == "hello"
     assert value1.start == 0
     assert value1.end == 5
@@ -36,7 +36,7 @@ def test_regex():
     integer_parse = regex(re.compile(r"\d+"))
     result = integer_parse(test_str)
     assert result.is_success()
-    value, remaining = result.force()
+    value, remaining = result.get_value()
     assert value.slice() == "123"
     assert remaining.index == 3
 

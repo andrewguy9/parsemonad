@@ -172,7 +172,7 @@ inline_all = entire(parse_inline)
 def parse_inline_text(s: str) -> List[Inline]:
     """Runs the inline grammar over one block's raw text (a header's or paragraph's content)."""
     result = parse_inline(start_of(s))
-    value, remaining = result.force()
+    value, remaining = result.get_value()
     assert remaining.remaining_len() == 0, f"inline grammar left unparsed text: {s[remaining.index:]!r}"
     return value
 
@@ -348,7 +348,7 @@ def parse_markdown(source: str) -> List[Block]:
     """Splits `source` into lines and runs the block grammar over Position[List[str]]."""
     lines = source.split("\n")
     result = parse_document(start_of(lines))
-    value, remaining = result.force()
+    value, remaining = result.get_value()
     assert remaining.remaining_len() == 0, f"block grammar left unparsed lines: {lines[remaining.index:]!r}"
     return value
 
@@ -377,7 +377,7 @@ Another paragraph here.
     # into the block's text (see the note above the block grammar).
     print()
     from parsemonad import children
-    tree, _ = parse_document(start_of(doc.split("\n"))).get_value()
+    tree, _ = parse_document(start_of(doc.split("\n"))).get_tree()
 
     def _tree(node, depth=0):
         print(f"{'  ' * depth}{node.name:10} {node.span[0]:>3}:{node.span[1]:<3} {node.text()!r}")

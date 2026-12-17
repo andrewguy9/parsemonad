@@ -39,7 +39,7 @@ def test_whitespace_and_comments_never_reach_the_parser():
 
 def test_parser_nodes_span_token_indices_and_tokens_span_the_source():
     src = "(a (b 12) c)"
-    tree, _ = parse_program(start_of(src)).get_value()
+    tree, _ = parse_program(start_of(src)).get_tree()
     outer, inner = select(tree, "list")
     tokens = outer.store.data
     assert outer.span == (0, 8) and inner.span == (2, 6)          # token indices
@@ -52,7 +52,7 @@ def test_parser_nodes_span_token_indices_and_tokens_span_the_source():
 
 def test_a_lists_children_are_its_tokens_and_sublists():
     src = "(a (b) c)"
-    tree, _ = parse_program(start_of(src)).get_value()
+    tree, _ = parse_program(start_of(src)).get_tree()
     outer = select(tree, "list")[0]
     assert [c.name for c in children(outer)] == ["(", "symbol", "list", "symbol", ")"]
     assert [c.text() for c in children(outer) if c.name != "list"] == ["(", "a", "c", ")"]
