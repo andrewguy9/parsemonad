@@ -1,6 +1,6 @@
 import warnings
 from collections.abc import Generator, Sized
-from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Set, Type, TypeVar, Tuple, Union
+from typing import Any, Callable, Dict, Generic, Iterator, List, NamedTuple, Optional, Set, Type, TypeVar, Tuple, Union
 
 __all__ = [
     # core types
@@ -15,7 +15,7 @@ __all__ = [
     "is_a", "keys",
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
-    "many_till", "between", "entire", "reparse", "eof", "adapt", "label", "lazy", "uncurry",
+    "many_till", "between", "entire", "reparse", "Reparsed", "kind", "source_span", "eof", "adapt", "label", "lazy", "uncurry",
     # deferred building
     "Span", "Node", "force", "children", "walk", "select",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
@@ -179,9 +179,17 @@ class Store(Generic[BXS]):
     makes two Positions comparable at all (see Position.__eq__). Two
     Store instances are never compared to each other -- there's exactly
     one per parse, constructed once at the entry point (see start_of).
+
+    A staged parse has one Store per stage: `reparse` makes the next
+    stage's Store from the value the stage before it produced, and
+    records that Store as `parent`. So from any Store the chain of
+    inputs leads back to the original, and a view of an earlier stage's
+    input can be parsed in place over the Store that holds it.
     """
-    def __init__(self, data: BXS):
+    def __init__(self, data: BXS, parent: Optional['Store'] = None):
         self.data = data
+        self.parent = parent
+
     def __len__(self) -> int:
         return len(self.data)
     def slice(self, lo: int, hi: int) -> BXS:
@@ -198,31 +206,36 @@ class Position(Generic[BXS]):
     equality of the underlying data) -- comparing Positions from unrelated
     parses is a programming error, not a meaningful "false."
 
-    Deliberately a point (just `index`), not a span: nothing in this
-    library narrows a live cursor to a sub-window mid-parse. Narrowing
-    only ever happens to *values* returned from a successful parse (e.g. a
-    regex match's span becoming a BoundedString), which is a separate
-    concern this type doesn't cover.
+    `end` is where the input stops for this parse: the Store's length
+    normally, or less when `reparse` runs an inner grammar over a window
+    of the outer input in place. Every primitive reads its input bound
+    from `end`, never from the Store's length, so a parse inside a window
+    sees end-of-input at the window's edge while its Positions, spans and
+    error offsets stay in the Store's own coordinates.
     """
-    def __init__(self, store: Store[BXS], index: int):
-        if index < 0 or index > len(store):
+    def __init__(self, store: Store[BXS], index: int, end: Optional[int] = None):
+        if end is None:
+            end = len(store)
+        if not (0 <= index <= end <= len(store)):
             raise ValueError("Position index out of range for its Store")
         self.store = store
         self.index = index
+        self.end = end
     def advance(self, n: int) -> 'Position[BXS]':
-        return Position(self.store, self.index + n)
+        return Position(self.store, self.index + n, self.end)
     def remaining_len(self) -> int:
-        return len(self.store) - self.index
+        return self.end - self.index
     def __eq__(self, other: object) -> bool:
         return (isinstance(other, Position)
                 and self.store is other.store
                 and self.index == other.index)
     def __repr__(self) -> str:
-        return f"Position({self.index}/{len(self.store)})"
+        return f"Position({self.index}/{self.end})"
 
 def start_of(data: BXS) -> Position[BXS]:
     """Wraps raw data in a fresh Store and returns a Position at its start -- the usual way to begin a parse."""
     return Position(Store(data), 0)
+
 
 #############################
 # String matching Functions #
@@ -287,7 +300,7 @@ def literal(expected: str
     On mismatch, returns an error message and consumes no input.
     """
     def parses_literal(p: Position[str]) -> ParseResult[BoundedString, str]:
-        if p.store.data.startswith(expected, p.index, len(p.store)):
+        if p.store.data.startswith(expected, p.index, p.end):
             selected = BoundedString(p.store.data, p.index, p.index + len(expected))
             return ParseResult(selected, p.advance(len(expected)))
         return ParseResult(ParseError(f'Expected "{expected}"', (p.index, len(p.store))), remaining=p)
@@ -306,7 +319,7 @@ def regex_match(pat: re.Pattern,
     if pat.pattern.startswith('^'):
         pass # raise ValueError("Regex pattern should not start with '^', it is implicit.")
     def parses_regex_match(p: Position[str]) -> ParseResult[re.Match, str]:
-        m = pat.match(p.store.data, p.index, len(p.store))
+        m = pat.match(p.store.data, p.index, p.end)
         if m:
             return ParseResult(m, p.advance(m.end() - p.index))
         return ParseResult(ParseError(f"Regex '{pat.pattern}' did not match.", (p.index, len(p.store))), p)
@@ -387,7 +400,7 @@ class BoundedArray(Generic[T]):
 def match_while(pred: Callable[[T], bool]) -> Callable[[Position[List[T]]], ParseResult[BoundedArray[T], List[T]]]:
     def parses_while(p: Position[List[T]]) -> ParseResult[BoundedArray[T], List[T]]:
         n = 0
-        while p.index + n < len(p.store) and pred(p.store.data[p.index + n]):
+        while p.index + n < p.end and pred(p.store.data[p.index + n]):
             n += 1
         matched = BoundedArray(p.store.data, p.index, p.index + n)
         return ParseResult(matched, p.advance(n))
@@ -400,7 +413,7 @@ def match_until(
 ) -> Callable[[Position[List[A]]], ParseResult[BoundedArray[A], List[A]]]:
     def parses_until(p: Position[List[A]]) -> ParseResult[BoundedArray[A], List[A]]:
         acc = initial()
-        remaining_len = len(p.store) - p.index
+        remaining_len = p.remaining_len()
         for n in range(remaining_len):
             a = p.store.data[p.index + n]
             acc = reducer(acc, a)
@@ -761,10 +774,10 @@ def reparse(
         inner: Callable[[Position[D]], ParseResult[B, D]],
         parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
         locate: Optional[Callable[[D, int], int]] = None,
-        ) -> Callable[[Position[BXS]], ParseResult[Tuple[A, B], BXS]]:
+        ) -> Callable[[Position[BXS]], ParseResult['Reparsed', BXS]]:
     """
-    Runs `parser`, then runs `inner` over a fresh Store holding
-    `derive(value)`, and gives `(value, inner_value)`. This is two-stage
+    Runs `parser`, then runs `inner` over `derive(value)`, and gives
+    `Reparsed(outer=value, inner=inner_value)`. This is two-stage
     parsing as one rule: a lexer feeding a parser, or a line-oriented
     block grammar whose blocks' text is parsed again by a character-
     oriented inline grammar. Written as a rule rather than as a call
@@ -773,39 +786,113 @@ def reparse(
     forced with it.
 
     `derive` receives `parser`'s raw value; use `force` on it if it holds
-    Nodes. The inner Nodes' spans are in the derived Store's coordinates,
-    and their `.store` says which Store that is. How the derived input
-    was made from the outer input is the caller's knowledge, since it
-    wrote `derive`, and mapping an inner span back to the outer input is
-    left to it. `inner` need not consume all of the derived input; wrap
-    it in `entire` if it must.
+    Nodes. It returns the input for `inner`. If that is a view of the
+    outer input (a BoundedString or BoundedArray over the same data, as
+    a regex group or a consumed token is), `inner` runs in place, over
+    that window of the same Store: its Nodes' spans and its errors are
+    in the outer coordinates already, and no `locate` is needed.
+    Otherwise (a lexer's token list, say) `inner` runs over a fresh
+    Store of the derived input.
 
-    If `inner` fails, its offsets are into the derived Store and mean
-    nothing in the outer one, so the failure is re-based. With `locate`,
-    `locate(derived, i)` gives the outer index for derived index `i`
-    (for a token list whose tokens are Nodes over the source,
-    `lambda toks, i: toks[i].span[0] if i < len(toks) else ...`), and
-    every frame is placed by it. Without it, every frame is placed at
-    `parser`'s start and the deepest frame's message keeps the inner
-    offset.
+    The inner Nodes' spans are in the derived Store's coordinates, and
+    their `.store` says which Store that is. `inner` need not consume
+    all of the derived input; wrap it in `entire` if it must.
+
+    If `inner` fails over a fresh Store, its offsets are into that Store
+    and mean nothing in the outer one, so the failure is re-based.
+    `locate(derived, i)` gives the outer index for derived index `i`,
+    and every frame is placed by it. When the derived input is a list of
+    Nodes (a lexer's tokens), the default `locate` is where token `i`
+    begins, by `source_span`. Otherwise, without `locate`, every frame
+    is placed at `parser`'s start and the deepest frame's message keeps
+    the inner offset.
     """
-    def parses_reparse(p: Position[BXS]) -> ParseResult[Tuple[A, B], BXS]:
+    def parses_reparse(p: Position[BXS]) -> ParseResult['Reparsed', BXS]:
         result = parser(p)
         if result.is_error():
             return result
         value, remaining = result.get_tree()
         derived = derive(value)
-        inner_result = inner(start_of(derived))
+        if isinstance(derived, (BoundedString, BoundedArray)):
+            # A window of an input already parsed: this stage's, or an
+            # earlier stage's reached through the Nodes in `value`. Parse
+            # it in place, over that Store. The inner Nodes and any error
+            # are in that input's coordinates already.
+            store = _store_over(_backing(derived), p.store)
+            inner_result = inner(Position(store, derived.start, derived.end))
+            if inner_result.is_error():
+                return ParseResult(inner_result.get_error(), p)
+            inner_value, _ = inner_result.get_tree()
+            return ParseResult(Reparsed(value, inner_value), remaining)
+        store = Store(derived, parent=p.store)
+        inner_result = inner(Position(store, 0))
         if inner_result.is_error():
             err = inner_result.get_error()
-            if locate is None:
+            where = locate
+            if where is None and isinstance(derived, list) and derived and all(isinstance(t, Node) for t in derived):
+                where = _locate_tokens
+            if where is None:
                 rebased = _rebase_error(err, lambda i: p.index, len(p.store), annotate=True)
             else:
-                rebased = _rebase_error(err, lambda i: locate(derived, i), len(p.store), annotate=False)
+                rebased = _rebase_error(err, lambda i: where(derived, i), len(p.store), annotate=False)
             return ParseResult(rebased, p)
         inner_value, _ = inner_result.get_tree()
-        return ParseResult((value, inner_value), remaining)
+        return ParseResult(Reparsed(value, inner_value), remaining)
     return parses_reparse
+
+class Reparsed(NamedTuple):
+    """What `reparse` gives: the first stage's value and the second's."""
+    outer: Any
+    inner: Any
+
+def _locate_tokens(tokens: List['Node'], i: int) -> int:
+    """Where index `i` of a token list is in the source the tokens are over."""
+    if i < len(tokens):
+        return source_span(tokens[i])[0]
+    return source_span(tokens[-1])[1] if tokens else 0
+
+def kind(name: str) -> Callable[[Position[List['Node']]], ParseResult['Node', List['Node']]]:
+    """
+    Over a list of Nodes (an earlier stage's tokens or lines), matches
+    one Node that a `label(name, ...)` rule produced, and gives it.
+    """
+    def is_kind(tok: Any) -> bool:
+        return isinstance(tok, Node) and name in tok.names
+    is_kind.__name__ = f"a {name!r} token"
+    return matches(is_kind)
+
+def source_span(node: 'Node') -> 'Span':
+    """
+    Where a Node is in the original input, whichever stage made it. A
+    Node parsed in place, or over the input itself, spans itself. A Node
+    over a list of earlier Nodes (a parser over a lexer's tokens, a block
+    grammar over lines) spans from the first Node it consumed to the
+    last, in their source, recursively. A Node that consumed nothing
+    spans the point where the next Node begins.
+    """
+    lo, hi = node.span
+    data = node.store.data
+    if isinstance(data, list) and data and all(isinstance(t, Node) for t in data):
+        if hi > lo:
+            return (source_span(data[lo])[0], source_span(data[hi - 1])[1])
+        return (_locate_tokens(data, lo),) * 2
+    return (lo, hi)
+
+def _backing(view: Any) -> Any:
+    """The sequence a BoundedString/BoundedArray is a window of."""
+    return view.s if isinstance(view, BoundedString) else view.l
+
+def _store_over(data: Any, store: Store) -> Store:
+    """
+    The Store holding `data`: this one, or an ancestor of it. A window
+    of an input no stage parsed gets a fresh Store.
+    """
+    st: Optional[Store] = store
+    while st is not None:
+        if st.data is data:
+            return st
+        st = st.parent
+    return Store(data)
 
 
 def eof(p: Position[BXS]) -> ParseResult[None, BXS]:
@@ -1002,7 +1089,9 @@ def force(x: Any) -> Any:
         return x._built
     if isinstance(x, tuple):
         forced = tuple(force(v) for v in x)
-        return x if all(a is b for a, b in zip(forced, x)) else forced
+        if all(a is b for a, b in zip(forced, x)):
+            return x
+        return type(x)(*forced) if hasattr(x, "_fields") else forced
     if isinstance(x, list):
         forced = [force(v) for v in x]
         return x if all(a is b for a, b in zip(forced, x)) else forced

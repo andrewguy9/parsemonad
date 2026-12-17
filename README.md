@@ -256,16 +256,23 @@ case is a lexer feeding a parser, and `examples/lexer_parser.py` is
 that: an S-expression lexer over `str` whose tokens are labelled Nodes,
 and a parser over the list of those Nodes, so a parsed list's leaves
 are the lexer's tokens and its span is a range of token indices that
-the tokens themselves map back to the file. The markdown example uses
-the same join for its line-oriented block grammar and character-
-oriented inline grammar, so `select(tree, "paragraph")[-1]` is a Node
-whose span is a range of lines and whose children are `bold span` and
-`text` Nodes with spans into that paragraph's joined text. Inner spans
-are in the derived input's coordinates, and `Node.store` says so.
+the tokens themselves map back to the file. When the next stage's input is a
+view of an input already parsed, `reparse` runs the inner grammar in
+place, over that window of the same Store, so its Nodes are in the
+outer coordinates with nothing to map.
 
-Everything built on top of a span — mapping it back through a joined or
-rewritten string, turning an edit to a node into a patch on the
-original — is deliberately left to the caller. `parsemonad`'s job ends
+Staging is a choice, not a requirement. The markdown example is one
+grammar over the file, block rules and inline rules together, and its
+tree has the same shape and the same file spans a staged version would
+give: `select(tree, "paragraph")[-1]` is a Node over the paragraph's
+characters, its `bold span` and `text` children are over theirs. A
+paragraph's line breaks are in the tree as newlines, and the `Text`
+builder turns them into spaces: the tree keeps what the file says, the
+value gets the convenience.
+
+Everything built on top of a span — turning an edit to a node into a
+patch on the original, tracking it through later edits — is
+deliberately left to the caller. `parsemonad`'s job ends
 at producing a tree that knows where it came from, in the coordinates
 of whatever it parsed.
 
@@ -275,8 +282,8 @@ of whatever it parsed.
 
 | Name | Description |
 |---|---|
-| `Store(data)` | The one backing sequence (`str`/`list`) a whole parse runs over. Constructed once per parse. |
-| `Position(store, index)` | A cursor into a `Store` — `(store, index)`, comparable when two positions share a store. |
+| `Store(data, parent=None)` | The one backing sequence (`str`/`list`) a parse runs over. Constructed once per parse by `start_of`; `reparse` makes one per stage, with the stage before it as `parent`, so any Store leads back to the original input. |
+| `Position(store, index, end=None)` | A cursor into a `Store`, comparable when two positions share a store. `end` is where its input stops: the Store's length, or the edge of the window `reparse` runs an inner grammar in. |
 | `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
 | `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
 | `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(built value, remaining)`; `.get_tree()` gives `(raw tree, remaining)`, the Node tree with every build still deferred. |
@@ -339,7 +346,9 @@ of whatever it parsed.
 | `chainr1(p, op)` | Like `chainl1`, but folds right-associatively. |
 | `chainl(p, op, default)` / `chainr(p, op, default)` | Like `chainl1`/`chainr1`, but return `default` instead of failing when `p` doesn't match at all. |
 | `entire(parser)` | Requires `parser` to consume all remaining input. |
-| `reparse(derive, inner, parser, locate=None)` | Runs `parser`, then runs `inner` over a fresh `Store` of `derive(value)`; gives `(value, inner_value)`. Two-stage parsing as one rule, so the second stage's Nodes sit under the first's in the parse tree. Inner spans are in the derived Store's coordinates; `locate(derived, i)` maps an inner index to the outer Store so inner errors point at the right place. |
+| `reparse(derive, inner, parser, locate=None)` | Runs `parser`, then runs `inner` over `derive(value)`, the next stage's input; gives `Reparsed(outer, inner)`. Two-stage parsing as one rule, so the second stage's Nodes sit under the first's in the parse tree. A derived input that is a view (`BoundedString`/`BoundedArray`) of an input already parsed is parsed in place, in that input's coordinates. Any other input gets a fresh Store; a failure in it is re-based with `locate(derived, i)`, by default at the token for a list of Nodes. |
+| `kind(name)` | Over a list of Nodes from an earlier stage, matches one that `label(name, ...)` produced. |
+| `source_span(node)` | Where a Node is in the original input, whichever stage made it: itself, or through the earlier-stage Nodes it consumed. |
 | `eof` | Succeeds only at the end of input; use as the last step of a top-level `chain(...)`. |
 | `adapt(bld, parser)` | Transforms a successful parse's value with `bld`, deferred: returns a `Node` holding `bld`, the value and the span, built by `force`. |
 | `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`; on success, names the `Node` so it can be found with `children`/`select`. |

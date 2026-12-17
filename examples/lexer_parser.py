@@ -34,8 +34,8 @@ from dataclasses import dataclass
 from typing import Callable, List, Union
 
 from parsemonad import (
-    Node, adapt, chain, either, entire, eof, format_result, label,
-    lazy, literal, matches, regex, reparse, select, start_of, zero_or_more,
+    Node, adapt, chain, either, entire, eof, format_result, kind, label,
+    lazy, literal, regex, reparse, select, source_span, start_of, zero_or_more,
 )
 
 #########
@@ -82,13 +82,6 @@ def tokens_of(source: str) -> List[Node]:
 # token Node gives the value its lexer rule built (an int, a str, a
 # Symbol), which is why the parser needs no builders for atoms at all.
 
-def kind(name: str) -> Callable:
-    def is_token(tok: Node) -> bool:
-        return name in tok.names
-    is_token.__name__ = f"a {name!r} token"
-    return matches(is_token)
-
-
 def make_expression() -> Callable:
     return label("expression", either(atom, lst))
 expression = lazy(make_expression)
@@ -112,16 +105,11 @@ def significant(tokens) -> List[Node]:
     return [tok for tok in tokens.slice() if tok.name not in ("space", "comment")]
 
 
-def locate(tokens: List[Node], i: int) -> int:
-    """Where token index `i` is in the source, so parser errors point at the token, not the file start."""
-    if i < len(tokens):
-        return tokens[i].span[0]
-    return tokens[-1].span[1] if tokens else 0
-
-
+# Over a list of token Nodes, `reparse` locates a parser error at the
+# token it happened on, so a stage-2 failure points into the file.
 parse_program = label("program", adapt(
-    lambda t: t[1],
-    reparse(significant, program, lex, locate=locate),
+    lambda t: t.inner,
+    reparse(significant, program, lex),
 ))
 
 Sexpr = Union[int, float, str, Symbol, List["Sexpr"]]
@@ -132,18 +120,6 @@ def parse(source: str) -> List[Sexpr]:
     result = parse_program(start_of(source))
     assert not result.is_error(), result.get_error()
     return result.get_value()[0]
-
-
-def source_span(node: Node, tokens: List[Node]):
-    """
-    A node's extent in the source, whichever stage it came from. A token
-    Node is over the source already. A parser Node spans token indices,
-    and the tokens know where they are.
-    """
-    if node.store.data is tokens:
-        lo, hi = node.span
-        return (tokens[lo].span[0], tokens[hi - 1].span[1]) if hi > lo else (locate(tokens, lo),) * 2
-    return node.span
 
 
 if __name__ == "__main__":
@@ -159,7 +135,7 @@ if __name__ == "__main__":
     tokens = select(tree, "list")[0].store.data
     print()
     for n in select(tree, "list"):
-        lo, hi = source_span(n, tokens)
+        lo, hi = source_span(n)
         print(f"list at tokens {n.span[0]:>2}:{n.span[1]:<2} = source {lo:>2}:{hi:<2} {src[lo:hi]!r}")
     twelve = select(tree, "number")[-1]
     print(f"the 12 is at {twelve.span} in the source: {src[twelve.span[0]:twelve.span[1]]!r}")

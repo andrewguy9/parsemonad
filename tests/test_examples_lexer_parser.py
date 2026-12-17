@@ -8,7 +8,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 from parsemonad import start_of, children, select, force, format_error
-from lexer_parser import Symbol, parse, parse_program, tokens_of, source_span
+from lexer_parser import Symbol, parse, parse_program, tokens_of
+from parsemonad import source_span
 
 
 def test_lexer_keeps_every_character_as_a_token():
@@ -43,11 +44,11 @@ def test_parser_nodes_span_token_indices_and_tokens_span_the_source():
     outer, inner = select(tree, "list")
     tokens = outer.store.data
     assert outer.span == (0, 8) and inner.span == (2, 6)          # token indices
-    assert source_span(outer, tokens) == (0, 12)
-    assert source_span(inner, tokens) == (3, 9) and src[3:9] == "(b 12)"
+    assert source_span(outer) == (0, 12)
+    assert source_span(inner) == (3, 9) and src[3:9] == "(b 12)"
     twelve = select(tree, "number")[0]
     assert twelve.store.data is src and twelve.span == (6, 8)      # a token Node is over the source
-    assert source_span(twelve, tokens) == (6, 8)
+    assert source_span(twelve) == (6, 8)
 
 
 def test_a_lists_children_are_its_tokens_and_sublists():

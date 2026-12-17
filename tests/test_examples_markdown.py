@@ -1,6 +1,6 @@
 """
-Exercises examples/markdown_ast.py -- the two-layer (block + inline)
-Markdown-to-AST parser -- to make sure headers, paragraphs, nested
+Exercises examples/markdown_ast.py -- the Markdown-to-AST parser, one
+grammar over the file -- to make sure headers, paragraphs, nested
 bullet lists, and inline spans keep working as parsemonad's own
 combinators evolve.
 """
@@ -83,6 +83,16 @@ def test_full_document():
     assert isinstance(blocks[2], BulletList)
     assert blocks[3] == Header(2, [Text("Subsection")])
     assert blocks[4] == Paragraph([Text("Another paragraph here.")])
+
+
+def test_bold_across_a_soft_break():
+    assert parse_markdown("**bold\nacross lines**\n")[0] == Paragraph([Bold([Text("bold across lines")])])
+
+
+def test_paragraph_does_not_start_on_a_bullet_at_an_odd_indent():
+    import pytest
+    with pytest.raises(AssertionError, match="Failed to parse document"):
+        parse_markdown("- a\n  - b\n - c\n")
 
 
 def test_inline_bold_and_italic():
