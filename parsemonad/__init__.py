@@ -15,7 +15,7 @@ __all__ = [
     "is_a", "keys",
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
-    "many_till", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
+    "many_till", "between", "entire", "reparse", "eof", "adapt", "label", "lazy", "uncurry",
     # deferred building
     "Span", "Node", "force", "children", "walk", "select",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
@@ -729,6 +729,80 @@ def entire(
                 return ParseResult(ParseError(f"Expected to consume all input, but {remaining.remaining_len()} items remain.", offset_of(remaining)), p)
             return ParseResult(value, remaining)
         return parses_entire
+
+
+def _rebase_error(err: ParseError, to_outer: Callable[[int], int], end: int, annotate: bool) -> ParseError:
+    """
+    Copies `err`'s chain with every frame's offset moved to the outer
+    Store by `to_outer`. With `annotate`, the deepest frame's message
+    keeps its own offset, for when `to_outer` cannot place it precisely.
+    """
+    frames: List[ParseError] = []
+    e: Optional[ParseError] = err
+    while e is not None:
+        frames.append(e)
+        e = e.cause
+    rebuilt: Optional[ParseError] = None
+    for f in reversed(frames):
+        msg = f.error
+        if rebuilt is None and annotate:
+            msg = f"{msg} (at offset {f.offset[0]} of the reparsed text)"
+        rebuilt = ParseError(msg, (to_outer(f.offset[0]), end), rebuilt, f.generic)
+    assert rebuilt is not None
+    return rebuilt
+
+
+def reparse(
+        derive: Callable[[A], D],
+        inner: Callable[[Position[D]], ParseResult[B, D]],
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        locate: Optional[Callable[[D, int], int]] = None,
+        ) -> Callable[[Position[BXS]], ParseResult[Tuple[A, B], BXS]]:
+    """
+    Runs `parser`, then runs `inner` over a fresh Store holding
+    `derive(value)`, and gives `(value, inner_value)`. This is two-stage
+    parsing as one rule: a lexer feeding a parser, or a line-oriented
+    block grammar whose blocks' text is parsed again by a character-
+    oriented inline grammar. Written as a rule rather than as a call
+    inside a builder, the second stage's Nodes hang under the first
+    stage's in the parse tree, are found by `children`/`select`, and are
+    forced with it.
+
+    `derive` receives `parser`'s raw value; use `force` on it if it holds
+    Nodes. The inner Nodes' spans are in the derived Store's coordinates,
+    and their `.store` says which Store that is. How the derived input
+    was made from the outer input is the caller's knowledge, since it
+    wrote `derive`, and mapping an inner span back to the outer input is
+    left to it. `inner` need not consume all of the derived input; wrap
+    it in `entire` if it must.
+
+    If `inner` fails, its offsets are into the derived Store and mean
+    nothing in the outer one, so the failure is re-based. With `locate`,
+    `locate(derived, i)` gives the outer index for derived index `i`
+    (for a token list whose tokens are Nodes over the source,
+    `lambda toks, i: toks[i].span[0] if i < len(toks) else ...`), and
+    every frame is placed by it. Without it, every frame is placed at
+    `parser`'s start and the deepest frame's message keeps the inner
+    offset.
+    """
+    def parses_reparse(p: Position[BXS]) -> ParseResult[Tuple[A, B], BXS]:
+        result = parser(p)
+        if result.is_error():
+            return result
+        value, remaining = result.get_value()
+        derived = derive(value)
+        inner_result = inner(start_of(derived))
+        if inner_result.is_error():
+            err = inner_result.get_error()
+            if locate is None:
+                rebased = _rebase_error(err, lambda i: p.index, len(p.store), annotate=True)
+            else:
+                rebased = _rebase_error(err, lambda i: locate(derived, i), len(p.store), annotate=False)
+            return ParseResult(rebased, p)
+        inner_value, _ = inner_result.get_value()
+        return ParseResult((value, inner_value), remaining)
+    return parses_reparse
+
 
 def eof(p: Position[BXS]) -> ParseResult[None, BXS]:
     """

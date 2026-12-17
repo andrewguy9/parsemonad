@@ -9,8 +9,8 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 from parsemonad import (
-    Node, start_of, adapt, label, chain, either, literal, regex, zero_or_more, sepby,
-    force, children, walk, select,
+    Node, ParseError, start_of, adapt, label, chain, either, entire, literal, regex,
+    zero_or_more, sepby, reparse, matches, force, children, walk, select, format_error,
 )
 import json_parser
 import markdown_ast as md
@@ -143,3 +143,153 @@ def test_markdown_bold_spans_skip_the_one_inside_code():
     assert text[:last.span[0]] + "**strong**" + text[last.span[1]:] == \
         "Some **bold** and *italic* text, with `**bold**` as code and **strong** again."
     assert force(tree)[-2] == md.Bold([md.Text("bold")])
+
+
+# -- reparse: two stages in one tree ---------------------------------------
+
+def _word_list():
+    word = label("word", adapt(lambda v: v.slice().upper(), regex(re.compile(r"[a-z]+"))))
+    words = adapt(lambda arr: arr.slice(), sepby(word, literal(" ")))
+    # Outer stage: a quoted line. Inner stage: the words inside the quotes.
+    quoted = label("quoted", adapt(
+        lambda t: t[1],
+        reparse(lambda m: m.slice()[1:-1], entire(words), regex(re.compile(r'"[^"]*"'))),
+    ))
+    return quoted
+
+
+def test_reparse_gives_outer_and_inner_values_and_forces_through():
+    n = _parse(_word_list(), '"ab cd"')
+    outer, inner = n.value          # raw: the outer match and the inner Node
+    assert outer.slice() == '"ab cd"' and isinstance(inner, Node)
+    assert force(n) == ["AB", "CD"]
+
+
+def test_reparse_inner_nodes_sit_under_the_outer_node_with_their_own_store():
+    n = _parse(_word_list(), '"ab cd"')
+    words = children(n)
+    assert [w.name for w in words] == ["word", "word"]
+    assert [w.span for w in words] == [(0, 2), (3, 5)]          # coordinates of the derived text
+    assert words[0].store is not n.store and words[0].store.data == "ab cd"
+    assert [w.text() for w in words] == ["ab", "cd"]
+    assert n.span == (0, 7) and n.text() == '"ab cd"'
+
+
+def test_reparse_inner_failure_is_rebased_to_the_outer_start_keeping_frames():
+    src = 'xx "ab 12"'
+    r = chain(literal("xx "), _word_list())(start_of(src))
+    assert r.is_error()
+    frames = []
+    e = r.get_error()
+    while e is not None:
+        frames.append(e)
+        e = e.cause
+    assert all(f.offset == (3, len(src)) for f in frames)        # every frame at the quoted rule's start
+    assert frames[0].error == "Failed to parse quoted"
+    assert "(at offset 3 of the reparsed text)" in frames[-1].error
+    assert "column 4" in format_error(r.get_error(), src)
+
+
+def test_reparse_with_locate_places_inner_frames_in_the_outer_store():
+    # Outer: the whole line. Inner: words, each a Node over the line, so a
+    # word's index locates to its span in the line.
+    word = label("word", adapt(lambda v: v.slice(), regex(re.compile(r"[a-z]+|[0-9]+"))))
+    lexed = entire(zero_or_more(either(word, regex(re.compile(r" +")))))
+    def is_letters(tok):
+        return force(tok).isalpha()
+    letters_only = entire(zero_or_more(matches(is_letters)))
+    def words(arr):
+        return [n for n in arr.slice() if isinstance(n, Node)]
+    def locate(toks, i):
+        return toks[i].span[0] if i < len(toks) else toks[-1].span[1]
+    src = "ab cd 12 ef"
+    r = reparse(words, letters_only, lexed, locate=locate)(start_of(src))
+    assert r.is_error()
+    assert r.get_error().offset[0] == 6                      # the "12" token, located in the line
+    assert "column 7" in format_error(r.get_error(), src)
+
+
+# -- the markdown example: block and inline stages in one tree -----------
+
+MD_DOC = """\
+# Title
+
+Some **bold** and *italic* text, with `**bold**` as code.
+
+- first item
+- second item
+  - nested item with **bold**
+- third item
+
+## Subsection
+
+A paragraph that wraps
+onto a second line with **bold** again.
+"""
+
+
+def _md_tree(doc):
+    return _parse(md.parse_document, doc.split("\n"))
+
+
+def test_markdown_tree_has_blocks_over_lines_and_inlines_over_block_text():
+    tree = _md_tree(MD_DOC)
+    assert [n.name for n in children(tree)] == ["header", "paragraph", "list", "header", "paragraph"]
+    para = select(tree, "paragraph")[-1]
+    assert para.span == (11, 13)                                   # line numbers
+    assert para.text() == ["A paragraph that wraps", "onto a second line with **bold** again."]
+    bold = select(para, "bold span")[0]
+    assert bold.store.data == "A paragraph that wraps onto a second line with **bold** again."
+    assert bold.span == (47, 55) and bold.text() == "**bold**"
+    assert [n.name for n in children(para)] == ["text", "bold span", "text"]
+
+
+def test_markdown_nested_list_items_are_nodes():
+    tree = _md_tree(MD_DOC)
+    lists = select(tree, "list")
+    assert [l.span for l in lists] == [(4, 8), (6, 7)]
+    inner_item = select(lists[1], "item")[0]
+    assert inner_item.text() == ["  - nested item with **bold**"]
+    assert select(inner_item, "bold span")[0].text() == "**bold**"
+
+
+def test_markdown_tree_locates_the_fourth_bold_in_the_source():
+    """
+    The task from the srcmap notes: change the **bold** in the Subsection
+    paragraph, and nothing else, when the string appears four times (one
+    inside a code span). Block spans are lines and inline spans are
+    offsets into the paragraph's joined text, so the map back to the file
+    is the line table plus the one fact that lines were joined with a
+    single space. Nothing in the grammar was written for this.
+    """
+    doc = MD_DOC
+    lines = doc.split("\n")
+    line_start = [0]
+    for line in lines:
+        line_start.append(line_start[-1] + len(line) + 1)
+
+    def to_source(block, offset):
+        k = block.span[0]
+        while offset > len(lines[k]):
+            offset -= len(lines[k]) + 1          # the join: one space per line break
+            k += 1
+        return line_start[k] + offset
+
+    tree = _md_tree(doc)
+    para = select(tree, "paragraph")[-1]
+    bold = select(para, "bold span")[0]
+    lo, hi = to_source(para, bold.span[0]), to_source(para, bold.span[1])
+    assert doc[lo:hi] == "**bold**" and lo == doc.rfind("**bold**")
+    out = doc[:lo] + "**strong**" + doc[hi:]
+    assert out.count("**bold**") == 3 and "`**bold**`" in out
+    assert out.splitlines()[-1] == "onto a second line with **strong** again."
+
+    # An edit across the line wrap: the leading text spans the join.
+    lead = children(para)[0]
+    lo, hi = to_source(para, lead.span[0]), to_source(para, lead.span[1])
+    assert doc[lo:hi] == "A paragraph that wraps\nonto a second line with "
+
+    # The forced AST is the one the example always produced.
+    assert force(para) == md.Paragraph([
+        md.Text("A paragraph that wraps onto a second line with "), md.Bold([md.Text("bold")]), md.Text(" again."),
+    ])

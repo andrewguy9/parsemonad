@@ -17,6 +17,12 @@ Two grammar layers, run in sequence:
     italic, code, and link spans -- ordinary recursive-descent parsing
     over `str`, the same shape as the JSON example.
 
+The two are joined by `reparse`, so the inline parse of a block is part
+of the block's rule rather than a call hidden in its builder: the raw
+parse tree holds the inline Nodes under the block Nodes, each with its
+span, and `parse_markdown` is `force` over that tree. See
+`parse_document` and the `_tree` demo at the bottom.
+
 Recursive nesting shows up at both layers: a list item can contain
 another (nested) list, and a bold span can contain a nested italic span
 (`**bold with *italic* inside**`) -- both handled the same way `lazy` is
@@ -63,9 +69,9 @@ from dataclasses import dataclass
 from typing import Callable, List, Union
 
 from parsemonad import (
-    ParseError, ParseResult, adapt, between, chain, either, eof, label,
-    lazy, literal, many_till, matches, one_or_more, optional, regex,
-    start_of, zero_or_more,
+    ParseError, ParseResult, adapt, between, chain, either, entire, eof,
+    label, lazy, literal, many_till, matches, one_or_more, optional, regex,
+    reparse, start_of, zero_or_more,
 )
 
 #######################
@@ -147,15 +153,20 @@ link = label("link", adapt(
 # on. `]` is included so a `link`'s `many_till(inline_atom, literal("]"))` can
 # actually see its own closing bracket as a terminator, rather than
 # plain_text greedily consuming straight through it.
-plain_text = adapt(lambda s: Text(s.slice()), regex(re.compile(r"[^*`\[\]]+")))
+plain_text = label("text", adapt(lambda s: Text(s.slice()), regex(re.compile(r"[^*`\[\]]+"))))
 
 # Last resort: a single special character (`*`, `` ` ``, `[`, `]`) that
 # didn't start a real span -- an unmatched `*` or stray `]` -- is just
 # literal text, not a hard failure. Tried only after every real span
 # alternative above has already had first refusal at this position.
-stray_char = adapt(lambda s: Text(s.slice()), regex(re.compile(r".")))
+stray_char = label("text", adapt(lambda s: Text(s.slice()), regex(re.compile(r"."))))
 
 parse_inline = adapt(lambda ba: ba.slice(), zero_or_more(inline_atom))
+
+# The inline grammar as the block grammar runs it: over a block's whole
+# text, all of which it must account for. (It always can: `stray_char`
+# accepts any single character the real spans refused.)
+inline_all = entire(parse_inline)
 
 
 def parse_inline_text(s: str) -> List[Inline]:
@@ -193,6 +204,15 @@ Block = Union[Header, Paragraph, BulletList]
 #########################
 # Block grammar: parser #
 #########################
+# Each block rule matches whole lines, then hands the block's text to the
+# inline grammar with `reparse`: the block's raw value and the inline
+# parse's value arrive together, `(lines, inlines)`, and the inline Nodes
+# sit under the block's Node in the parse tree. Their spans are in the
+# coordinates of the text `derive` made (a header's content after the
+# `#`s; a paragraph's lines joined with single spaces; a bullet's content
+# after the marker), which is why those derivations are written as
+# named functions below: anyone mapping an inline span back to the
+# source needs to know them, and they are all there is to know.
 # Markdown's block structure is fundamentally line-oriented and
 # indentation-sensitive -- whether a line continues a paragraph, starts
 # a list item, or nests one list inside another depends on comparing
@@ -231,16 +251,28 @@ def _is_plain_line(line: str) -> bool:
     return not _is_blank(line) and not _is_header_line(line) and not _is_bullet_line(line)
 
 
+def _header_level(line: str) -> int:
+    return len(_header_match(line).group(1))
+
+
+def _header_text(line: str) -> str:
+    return _header_match(line).group(2)
+
+
+def _paragraph_text(lines) -> str:
+    return " ".join(lines.slice())
+
+
 header_line = label("header", adapt(
-    lambda line: Header(len(_header_match(line).group(1)), parse_inline_text(_header_match(line).group(2))),
-    matches(_is_header_line),
+    lambda t: Header(_header_level(t[0]), t[1]),
+    reparse(_header_text, inline_all, matches(_is_header_line)),
 ))
 
 blank_line = matches(_is_blank)
 
 paragraph = label("paragraph", adapt(
-    lambda ba: Paragraph(parse_inline_text(" ".join(ba.slice()))),
-    one_or_more(matches(_is_plain_line)),
+    lambda t: Paragraph(t[1]),
+    reparse(_paragraph_text, inline_all, one_or_more(matches(_is_plain_line))),
 ))
 
 
@@ -268,16 +300,16 @@ def make_bullet_list_at(indent: int) -> Callable:
         return _is_bullet_line(line) and _bullet_indent(line) == indent
 
     def make_item() -> Callable:
-        return adapt(
-            lambda parts: ListItem(parse_inline_text(_bullet_text(parts[0])), parts[1]),
+        return label("item", adapt(
+            lambda parts: ListItem(parts[0][1], parts[1]),
             chain(
-                matches(is_bullet_at_indent),
+                reparse(_bullet_text, inline_all, matches(is_bullet_at_indent)),
                 optional(lazy(lambda: make_nested_list(indent)), lambda: None),
             ),
-        )
+        ))
     item = lazy(make_item)
 
-    return adapt(lambda ba: BulletList(ba.slice()), one_or_more(item))
+    return label("list", adapt(lambda ba: BulletList(ba.slice()), one_or_more(item)))
 
 
 def make_nested_list(parent_indent: int) -> Callable:
@@ -300,7 +332,7 @@ def make_nested_list(parent_indent: int) -> Callable:
     return parses_nested
 
 
-top_level_bullet_list = label("list", make_bullet_list_at(0))
+top_level_bullet_list = make_bullet_list_at(0)
 
 block = label("a block", either(header_line, top_level_bullet_list, paragraph))
 
@@ -339,4 +371,17 @@ Another paragraph here.
 """
     for block in parse_markdown(doc):
         print(block)
+
+    # The same parse, unforced: every labelled rule with the text it
+    # consumed. Block spans are line numbers; inline spans are offsets
+    # into the block's text (see the note above the block grammar).
+    print()
+    from parsemonad import children
+    tree, _ = parse_document(start_of(doc.split("\n"))).get_value()
+
+    def _tree(node, depth=0):
+        print(f"{'  ' * depth}{node.name:10} {node.span[0]:>3}:{node.span[1]:<3} {node.text()!r}")
+        for child in children(node):
+            _tree(child, depth + 1)
+    _tree(tree)
 
