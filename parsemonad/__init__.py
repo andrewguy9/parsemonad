@@ -953,41 +953,67 @@ def reparse(
         parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
         ) -> Callable[[Position[BXS]], ParseResult['Reparsed', BXS]]:
     """
-    Runs `parser`, then runs `inner` over `derive(value)`, and gives
-    `Reparsed(outer=value, inner=inner_value)`. This is two-stage
-    parsing as one rule: a lexer feeding a parser, or a block grammar
-    whose blocks' content is parsed again by another grammar. Written as
-    a rule rather than as a call inside a builder, the second stage's
-    Nodes hang under the first stage's in the parse tree, are found by
-    `children`/`select`, and are forced with it.
+    Parse something, then parse what you found with a different grammar.
 
-    `derive` receives `parser`'s raw value and returns the next stage's
-    input. `inner` always runs over a fresh Store of it, from offset 0,
-    so the inner grammar is written as if its input were the whole
-    world; the new Store's `parent` and `pieces` say where that input
-    came from, and `source_span`/`source_segments` on any inner Node
-    give its place in the original. What `derive` returns decides the
-    map:
+    Some input is really two languages, one inside the other. A block
+    quote in Markdown is a run of `> ` lines, and between the prefixes
+    is a whole Markdown document. A C file is text, and the tokens a
+    lexer finds in it are the input to the parser proper. An `#include`
+    line names another file that has to be parsed in the middle of this
+    one. In each case there is an outer grammar that finds the thing,
+    and an inner grammar that should be able to parse its content as if
+    that content were the whole input -- a grammar for quoted Markdown
+    should not have to know about `> `, and a parser over tokens should
+    not have to know about whitespace.
 
-    - a BoundedString/BoundedArray, a window of an input already parsed
-      (a regex group, a consumed token's text): one piece;
-    - a `Projection` (see `project`): its pieces, for content assembled
-      from several ranges, such as block-quote lines with their prefixes
-      dropped;
-    - a list of Nodes from one Store (a lexer's tokens): one piece per
-      token;
-    - a `Store` (`Store(text, name="util.h")` for the file an include
-      directive names): a new universe. Its offsets are its own; one
-      piece records that the whole of it came from the range `parser`
-      consumed, which is what `origins` reports as "included from";
-    - anything else: a universe of its own with no map in; the whole of
-      it came from the range `parser` consumed, and that is all that is
-      known.
+    `reparse(derive, inner, parser)` is that in one rule. It runs
+    `parser` (the outer grammar), hands its raw value to `derive`,
+    which returns the inner grammar's input, and runs `inner` over that
+    input from offset 0. The value is `Reparsed(outer, inner)`: what the
+    outer grammar found and what the inner grammar made of it.
 
-    `inner` need not consume all of the derived input; wrap it in
-    `entire` if it must. If `inner` fails, its error is returned as it
-    is, in the inner Store's coordinates, with that Store on it: like a
-    Node, it is placed through the maps when something asks.
+        quote_line = regex(re.compile(r"> ?([^\n]*\n)"), group=1)
+        blockquote = adapt(
+            lambda r: BlockQuote(r.inner),
+            reparse(lambda lines: project(lines.slice()), document, one_or_more(quote_line)),
+        )
+
+    Here `one_or_more(quote_line)` is the outer grammar; `derive` joins
+    the lines' content with `project`, dropping the prefixes; and
+    `document`, the ordinary block grammar, is the inner one. Nothing
+    in `document` knows it is inside a quote.
+
+    Why a rule and not a call inside a builder? Because then the inner
+    grammar's Nodes hang under the outer rule's Node in the parse tree:
+    `children`/`select` find them, `force` builds them with the rest,
+    and -- the part you cannot get by hand -- every one of them, and
+    every error from the inner grammar, can say where it is in the
+    original file. The inner grammar ran over a fresh Store at offset 0,
+    but that Store knows where its input came from, so `source_span`,
+    `source_segments` and `origins` translate inner positions back
+    without the grammar author doing any arithmetic. A bold span that
+    crosses two quoted lines maps to two ranges of the file; an error in
+    an included header reports "in util.h, included from main.c".
+
+    What `derive` returns decides how the inner input maps back:
+
+    - a `BoundedString`/`BoundedArray` -- a window of input already
+      parsed, like a regex group or a token's text -- maps as one run;
+    - a `Projection` from `project(views)` -- content assembled from
+      several ranges, like quote lines with their prefixes dropped --
+      maps run by run;
+    - a list of Nodes from one Store -- a lexer's tokens -- maps each
+      token to its range in the text;
+    - a `Store` -- `Store(text, name="util.h")` for an included file --
+      is a new universe: its offsets are its own, and all that is
+      recorded is which range of the outer input brought it in;
+    - anything else is a new universe with no map in.
+
+    `inner` need not consume all of its input; wrap it in `entire` if it
+    must. If `inner` fails, the error comes back as it is, with the
+    inner Store on it, and is placed through the maps when compared or
+    formatted; a failure in another universe counts as progress for
+    `either`, since the outer grammar consumed its input to get there.
     """
     def parses_reparse(p: Position[BXS]) -> ParseResult['Reparsed', BXS]:
         result = parser(p)
