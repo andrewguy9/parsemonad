@@ -258,10 +258,15 @@ class Store(Generic[BXS]):
     should be attributed back to the original file, so we must track
     where a given span came from origionally. We say that each input
     source is a "universe". Each store has a universe and coordinates
-    within a universe are comparable. Coordinates across universe
-    boundaries are not. `source_segments` translates a
-    Node's span up to its universe `origins` goes on through each
-    enclosing universe when reporting providence.
+    within a universe are comparable. 
+    
+    Here is a table to help you understand how to use coordinates.
+    * Same universe same store - comparable.
+    * Same universe different store - comparable when converted.
+    * Different universes - never comparable.
+    
+    `source_segments` translates a Node's span up to its universe 
+    `origins` goes on through each enclosing universe when reporting providence.
     """
     def __init__(self, data: BXS, parent: Optional['Store'] = None,
                  pieces: Optional[List[Tuple[int, int, int, int]]] = None,
