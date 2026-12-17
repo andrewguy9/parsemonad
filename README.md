@@ -44,6 +44,17 @@ Failed to parse JSON
      ^
 ```
 
+And a parse does not throw away the input on its way to the value. The
+builders you give `adapt` are not run during the parse: the result is a
+tree of `Node`s, one per rule, each holding its builder, the raw pieces
+the rule matched, and the exact range of input it consumed. `force()`
+runs the builders and gives you the value the grammar describes; until
+then the tree is there to be looked at. So every parser written with
+`parsemonad` is also a source map of its input, with no provenance code
+in the grammar at all — the JSON parser below can tell you which `2` in
+`[1, 2, 2]` a value came from, and let you edit that one in place (see
+[The parse tree](#the-parse-tree-provenance-for-free)).
+
 ## Install
 
 ```
@@ -88,6 +99,13 @@ point, not threaded by hand through every wrapper.
   language's real stack trace, not a single "parse failed" message.
   `label(name, parser)` adds a named frame at grammar boundaries worth
   naming to a person reading the error (`label("a JSON value", ...)`).
+- **Building is deferred.** `adapt(bld, parser)` does not call `bld`. It
+  returns a `Node` that remembers `bld`, what `parser` matched, and the
+  span of input that was. The raw result of a parse is therefore a
+  concrete syntax tree mirroring the grammar, with a position at every
+  rule and nothing discarded; `force()` folds it into the value. The
+  same `label` names that frame an error name the nodes of that tree,
+  so the vocabulary you navigate a parse by is the one you debug it by.
 
 ## Example: a JSON parser in ~30 lines
 
@@ -122,7 +140,7 @@ json_value = lazy(make_json_value)
 json_list = label("list", adapt(lambda t: t[1].slice(),
                   chain(literal("["), sepby(json_value, literal(",")), literal("]"))))
 
-json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, literal(":"), json_value))
+json_object_kv = label("member", adapt(lambda kv: (kv[0], kv[2]), chain(json_string, literal(":"), json_value)))
 json_object = label("object", adapt(lambda t: dict(t[1].slice()),
                     chain(literal("{"), sepby(json_object_kv, literal(",")), literal("}"))))
 
@@ -130,7 +148,9 @@ parse_json = label("JSON", adapt(lambda parts: parts[0], chain(json_value, eof))
 ```
 
 `json_value` is defined recursively (a JSON value can contain a list of
-JSON values), so it has to be built lazily (`lazy(make_json_value)`) —
+JSON values), so the *parser* has to be built lazily
+(`lazy(make_json_value)`; this is about constructing the grammar, not
+about deferring the values it builds, which every `adapt` does) —
 `json_list`/`json_object` aren't assigned yet at the point `make_json_value`
 is *defined*, only by the time it's first *called*.
 
@@ -152,7 +172,7 @@ result.is_error()  # True
 ```
 
 Walking `.cause` from the outermost frame down to the innermost —
-exactly what `label` and `chain`/`until`'s automatic error-chaining
+exactly what `label` and `chain`/`many_till`'s automatic error-chaining
 produce with no extra code — turns `[1,2,]`'s failure into a real stack
 trace instead of a single flat message:
 
@@ -174,6 +194,63 @@ that gets a source-line caret — is exactly where parsing stopped making
 progress. `offset_to_location` turns that deepest frame's absolute
 offset into a 1-indexed `(line, column)` pair for the person reading it.
 
+### The parse tree: provenance for free
+
+Nothing in `parse_json` above records positions, and no builder was
+written with provenance in mind. Yet the raw result of the parse is a
+tree that knows exactly where every value came from, because `adapt`
+defers the build. `get_value()` gives that tree; `force()` gives the
+built value:
+
+```python
+from parsemonad import children, force, select, start_of
+
+src = '{"a":2,"b":[1,2,2],"c":{"d":null}}'
+tree, _ = parse_json(start_of(src)).get_value()
+
+# Which 2 is root["b"][1]?
+members = {force(k): v for k, v in map(children, select(tree, "member"))}
+two = children(members["b"])[1]
+two.span     # (14, 15)
+two.text()   # '2'
+force(two)   # 2.0
+
+# Edit that one in place, leaving every other byte of the document alone.
+src[:two.span[0]] + "9" + src[two.span[1]:]
+# '{"a":2,"b":[1,9,2],"c":{"d":null}}'
+
+force(tree)  # {'a': 2.0, 'b': [1.0, 2.0, 2.0], 'c': {'d': None}}
+```
+
+The tree is navigated by the names `label` gives rules. `children(node)`
+is the labelled nodes directly below `node`, looking through the
+unlabelled plumbing between them (the adapts inside `tok`, punctuation,
+a builder that only reshapes a tuple); `walk(node)` is the labelled tree
+depth first in source order; `select(node, *names)` matches a path of
+label names by descent, like XPath's `//`. Labelling a rule is therefore
+part of designing a grammar, not only its error messages: an unlabelled
+rule is still parsed and still built, but it does not appear as a node
+you can ask for. The one grammar change the example above needed was
+`label("member", ...)` on the key/value rule, so keys pair with values.
+Every `Node` also has `.names` (a label over an `either` stacks onto the
+branch's node rather than wrapping it, so a list is one node named both
+`list` and `a JSON value`), `.span`, `.text()`, and `.value`, the raw
+pieces the rule matched, for anyone debugging a grammar.
+
+Two consequences of building late are worth knowing. Builders run when
+you `force`, not during the parse, so a builder cannot steer the parse
+by raising, and should not read `get_context`, whose scope has ended by
+then; use the value specs (`is_a`, `keys`) or a parser for checks that
+must fail a branch. And a build runs at most once: `force` caches on the
+node, and returns containers unchanged when nothing inside them was a
+node, so forcing a tree twice is free and forcing a tree with no adapts
+in it is the identity.
+
+Everything built on top of a span — mapping it back through a joined or
+rewritten string, turning an edit to a node into a patch on the
+original — is deliberately left to the caller. `parsemonad`'s job ends
+at producing a tree that knows where it came from.
+
 ## API
 
 ### Core types
@@ -184,10 +261,21 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `Position(store, index)` | A cursor into a `Store` — `(store, index)`, comparable when two positions share a store. |
 | `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
 | `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
-| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.force()` / `.get_error()`. |
+| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(raw tree, remaining)`, `.force()` gives `(built value, remaining)`. |
 | `made_progress(start, err)` | True if `err` reflects real progress past `start` — the position comparison `either`/`zero_or_more`/`optional` use to decide whether to swallow a failure or propagate it. |
 | `offset_of(position)` | The absolute `(start, end)` offset for a `Position`. |
 | `offset_to_location(bounded_string, index)` | Converts an absolute index into a 1-indexed `(line, column)` pair, for presenting an error to a person. |
+
+### The parse tree
+
+| Name | Description |
+|---|---|
+| `Node` | What `adapt` returns: `.bld`, `.value` (the raw pieces the rule matched, which may hold Nodes), `.span` (the `(start, end)` range of input consumed), `.store`, `.names` (the labels on this rule, innermost first) and `.name` (the innermost). `.text()` is the consumed input; `.force()` builds. |
+| `Span` | `Tuple[int, int]`: a `Node.span`. The same shape as an error's offset but a different thing: a genuine extent of input, `(i, i)` for a rule that consumed nothing. |
+| `force(x)` | Performs every deferred build in `x`, children first, caching on each Node; tuples, arrays and dicts are rebuilt around their forced contents only if something inside changed. |
+| `children(node)` | The labelled Nodes directly below `node`, in source order, looking through unlabelled Nodes. |
+| `walk(node)` | `node` and every labelled Node below it, depth first, in source order. |
+| `select(node, *names)` | The Nodes below `node` matching a path of label names, each step a descendant of the last, deduplicated, in source order. |
 
 ### String primitives
 
@@ -234,8 +322,8 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `chainl(p, op, default)` / `chainr(p, op, default)` | Like `chainl1`/`chainr1`, but return `default` instead of failing when `p` doesn't match at all. |
 | `entire(parser)` | Requires `parser` to consume all remaining input. |
 | `eof` | Succeeds only at the end of input; use as the last step of a top-level `chain(...)`. |
-| `adapt(bld, parser)` | Transforms a successful parse's value with `bld`. |
-| `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`. |
+| `adapt(bld, parser)` | Transforms a successful parse's value with `bld`, deferred: returns a `Node` holding `bld`, the value and the span, built by `force`. |
+| `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`; on success, names the `Node` so it can be found with `children`/`select`. |
 | `lazy(get_parser)` | Defers building a parser until first use — needed for recursive grammars. |
 | `uncurry(f)` | Converts an `f(a, b, ...)` into `f((a, b, ...))`, for feeding `chain`'s tuple results into ordinary functions. |
 
@@ -432,7 +520,7 @@ chain(literal("["), optional(chain(item, zero_or_more(chain(literal(","), item))
 `parsemonad` grew out of a concrete bug: a parser combinator that decides
 "has this branch tried and failed, or is it still in progress" purely
 from *whether it consumed input*, the way Parsec's `<|>` does, rather
-than requiring every combinator to remember and forward a flag. Two
+than requiring every combinator to remember and forward a flag. Three
 migrations shaped the current design:
 
 1. Splitting a parse's backing sequence (`Store`) from its live cursor
@@ -444,6 +532,20 @@ migrations shaped the current design:
    between, and broke twice in practice when a new wrapper forgot to —
    with `made_progress(start, err)`, computed fresh at each decision
    point from two positions that are always available anyway.
+3. Making `adapt` lazy. It began as a note at the bottom of the module
+   ("bld functions could be lazy") and became the answer to a question
+   from a sibling project about provenance: how does an edit to a parsed
+   value find its way back to the input? The first attempts added
+   position-carrying wrappers (`spanned`, `adapt_spanned`) that every
+   rule wanting a span had to opt into, and the grammars that used them
+   grew builders that did arithmetic on spans. Deferring the build made
+   all of that unnecessary. The parser already knows the extent of every
+   rule — the `Position` it was handed and the one it returned — and
+   `adapt` was the one place that threw it away. Keeping it, and keeping
+   the raw pieces alongside the builder, turns every parse into a
+   concrete syntax tree for free; `force` is the fold that was being run
+   eagerly before. As with the other two migrations, the move was from
+   carrying something by hand to reading it off what is already there.
 
 `chainl1`/`chainr1`/`sepby1`/`sepby` come from Hutton & Meijer's
 ["Monadic Parser

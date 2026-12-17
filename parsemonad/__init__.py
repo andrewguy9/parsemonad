@@ -1486,7 +1486,7 @@ def repl(parser: Callable[[Position[str]], ParseResult[A, str]], prompt: str = "
         print(format_result(parser, source))
 
 # Cool ideas:
-# 1. bld functions could by lazy, so you only call them when the ParseResult.get_value() is called.
-# 2. We could make the error type polymorphic so you can have richer error types.
-# 3. We could have a better BoundedString printer that shows context around the error.
-# 4. We could have a way to combine errors from multiple parsers, to provide stack trace like info.
+# 1. We could make the error type polymorphic so you can have richer error types.
+# 2. We could have a better BoundedString printer that shows context around the error.
+# 3. We could have a way to combine errors from multiple parsers, to provide stack trace like info.
+# (Lazy bld functions, once the first idea here, are now how adapt works: see "Deferred building".)
