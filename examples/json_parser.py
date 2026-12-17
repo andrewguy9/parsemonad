@@ -28,8 +28,8 @@ Or pass `--repl` to get an interactive prompt instead:
 import re
 from typing import Callable, Dict, List, Union
 from parsemonad import (
-    ParseResult, Position, adapt, between, chain, either, eof, format_result,
-    label, lazy, literal, regex, repl, until,
+    ParseResult, Position, adapt, chain, either, eof, format_result, label,
+    lazy, literal, many_till, regex, repl, sepby,
 )
 
 
@@ -56,14 +56,13 @@ json_number = tok(adapt(
     regex(re.compile(r'-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?')),
 ))
 
-json_string_open = tok(literal('"'))
+# The quotes are matched tightly and the whitespace after the string is
+# skipped by the tok() around the whole rule: a tok() on the opening quote
+# would skip whitespace *inside* the string.
 json_string_body = regex(re.compile(r'(?:[^"\\]+|\\.)*'))  # TODO: handle JSON string escapes.
-json_string_close = tok(literal('"'))
-json_string = label("string", between(
-    json_string_open,
-    adapt(lambda ba: "".join(chunk.slice() for chunk in ba.slice()),
-          until(json_string_close, json_string_body)),
-    json_string_close))
+json_string = tok(label("string", adapt(
+    lambda t: "".join(chunk.slice() for chunk in t[1][0].slice()),
+    chain(literal('"'), many_till(json_string_body, literal('"'))))))
 
 # Explicit forward declaration for recursive types.
 JsonValue = Union[None, bool, float, str, List['JsonValue'], Dict[str, 'JsonValue']]
@@ -73,13 +72,14 @@ def make_json_value() -> Callable[[Position[str]], ParseResult[JsonValue, str]]:
     ))
 json_value = lazy(make_json_value)
 
-json_list_elems = until(tok(literal("]")), json_value, tok(literal(",")))
-json_list = label("list", adapt(lambda ba: ba.slice(),
-                  between(tok(literal("[")), json_list_elems, tok(literal("]")))))
+# Hutton & Meijer's `bracket open (p sepby sep) close`: the closer is named
+# once, and fails at the first position the list could not continue from.
+json_list = label("list", adapt(lambda t: t[1].slice(),
+                  chain(tok(literal("[")), sepby(json_value, tok(literal(","))), tok(literal("]")))))
 
-json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, tok(literal(":")), json_value))
-json_object_elems = adapt(lambda kvs: dict(kvs.slice()), until(tok(literal("}")), json_object_kv, tok(literal(","))))
-json_object = label("object", between(tok(literal("{")), json_object_elems, tok(literal("}"))))
+json_object_kv = label("member", adapt(lambda kv: (kv[0], kv[2]), chain(json_string, tok(literal(":")), json_value)))
+json_object = label("object", adapt(lambda t: dict(t[1].slice()),
+                    chain(tok(literal("{")), sepby(json_object_kv, tok(literal(","))), tok(literal("}")))))
 
 # Skip any leading whitespace once at the top, since tok() only handles
 # whitespace *after* each token; eof requires all input (including any

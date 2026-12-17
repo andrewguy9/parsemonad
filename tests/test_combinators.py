@@ -1,5 +1,7 @@
 import re
 
+import pytest
+
 from parsemonad import (
     BoundedString,
     Position,
@@ -23,6 +25,7 @@ from parsemonad import (
     sepby,
     sepby1,
     start_of,
+    many_till,
     until,
     zero_or_more,
 )
@@ -273,60 +276,90 @@ def test_optional_label():
     assert err.cause is not None and err.cause.error == 'Expected "b"'
 
 
-def test_until():
+def test_many_till():
     parse_a = literal("a")
-    parse_comma = literal(",")
     parse_close = literal("]")
-    parse_as = until(parse_close, parse_a, parse_comma)
 
-    test_str1 = start_of("a,a]")
-    result1 = parse_as(test_str1)
-    assert result1.is_success()
-    value1, remaining1 = result1.get_value()
-    assert list(map(lambda bs: bs.slice(), value1.slice())) == ["a"] * 2
-    assert remaining1.index == 3  # terminator peeked, not consumed.
-
-    test_str2 = start_of("]")
-    result2 = parse_as(test_str2)
-    assert result2.is_success()
-    value2, remaining2 = result2.get_value()
-    assert len(value2) == 0
-    assert remaining2.index == 0
-
-    # Trailing separator with nothing after it: a real failure -- not a
-    # silent "list is over."
-    test_str3 = start_of("a,]")
-    result3 = parse_as(test_str3)
-    assert result3.is_error()
-    err3 = result3.get_error()
-    assert err3.error == 'Expected "a"'
-
-    # Malformed element after a valid separator: also a real failure.
-    test_str4 = start_of("a,b]")
-    result4 = parse_as(test_str4)
-    assert result4.is_error()
-    assert result4.get_error().error == 'Expected "a"'
-
-    # No separator: repeatedly matches element_parser with nothing between
-    # attempts, until the terminator shows up. This is the shape a string
-    # body needs -- "characters until a closing quote" has no separator.
+    # Elements up to the closer; the closer is consumed and returned.
     parse_char = regex(re.compile(r"[^\]]"))
-    parse_no_sep = until(parse_close, parse_char)
+    body = many_till(parse_char, parse_close)
+    (chars, close), remaining = body(start_of("abc]x")).get_value()
+    assert [c.slice() for c in chars.slice()] == ["a", "b", "c"]
+    assert close.slice() == "]"
+    assert remaining.index == 4
 
-    test_str5 = start_of("abc]")
-    result5 = parse_no_sep(test_str5)
-    assert result5.is_success()
-    value5, remaining5 = result5.get_value()
-    assert list(map(lambda bs: bs.slice(), value5.slice())) == ["a", "b", "c"]
-    assert remaining5.index == 3
+    # Closer immediately: zero elements.
+    (chars, close), remaining = body(start_of("]")).get_value()
+    assert len(chars) == 0
+    assert remaining.index == 1
 
-    # Terminator never appears and the element parser can't make further
-    # progress at end of input: a real failure, not an infinite loop.
-    empty_ok = literal("")  # always succeeds, consumes nothing.
-    stuck = until(parse_close, empty_ok)
-    result6 = stuck(start_of("xyz"))
-    assert result6.is_error()
-    assert result6.get_error().error == "Made no progress before end of input"
+    # The closer is tried first, so an element parser that would also
+    # match it never swallows it.
+    anything = regex(re.compile(r"."))
+    (chars, _), remaining = many_till(anything, parse_close)(start_of("a]b]")).get_value()
+    assert [c.slice() for c in chars.slice()] == ["a"]
+    assert remaining.index == 2
+
+    # No quiet stop: an element failure before the closer is a real error.
+    result = many_till(parse_a, parse_close)(start_of("ab]"))
+    assert result.is_error()
+    assert result.get_error().error == 'Expected "a"'
+    assert result.get_error().offset[0] == 1
+
+    # A closer that fails after consuming input propagates, as from either.
+    double_close = chain(literal("]"), literal("]"))
+    result = many_till(parse_a, double_close)(start_of("a]x"))
+    assert result.is_error()
+    assert result.get_error().error == 'Expected "]"'
+    assert result.get_error().offset[0] == 2
+
+    # Closer never appears and the element can't make progress: a real
+    # failure, not an infinite loop.
+    empty_ok = literal("")
+    result = many_till(empty_ok, parse_close)(start_of("xyz"))
+    assert result.is_error()
+    assert result.get_error().error == "Made no progress before end of input"
+
+
+def test_bracketed_separated_list_is_chain_sepby_close():
+    """The paper's `bracket open (p sepby sep) close`, which replaces until + between."""
+    parse_a = literal("a")
+    parse_list = chain(literal("["), sepby(parse_a, literal(",")), literal("]"))
+
+    (_, items, _), remaining = parse_list(start_of("[a,a]")).get_value()
+    assert [x.slice() for x in items.slice()] == ["a", "a"]
+    assert remaining.index == 5
+
+    (_, items, _), remaining = parse_list(start_of("[]")).get_value()
+    assert len(items) == 0
+
+    # Trailing separator: the element after a matched separator is
+    # mandatory, so this is a real failure at the "]" -- not a silent end.
+    result = parse_list(start_of("[a,]"))
+    assert result.is_error()
+    assert result.get_error().error == 'Expected "a"'
+    assert result.get_error().offset[0] == 3
+
+    # Malformed element after a valid separator: same.
+    result = parse_list(start_of("[a,b]"))
+    assert result.is_error()
+    assert result.get_error().error == 'Expected "a"'
+    assert result.get_error().offset[0] == 3
+
+    # Missing separator: the sequence ends quietly and the closer fails
+    # where the list could not continue.
+    result = parse_list(start_of("[a a]"))
+    assert result.is_error()
+    assert result.get_error().error == 'Expected "]"'
+    assert result.get_error().offset[0] == 2
+
+
+def test_until_is_deprecated_but_still_works():
+    with pytest.warns(DeprecationWarning, match="many_till"):
+        parse_as = until(literal("]"), literal("a"), literal(","))
+    value, remaining = parse_as(start_of("a,a]")).get_value()
+    assert len(value) == 2
+    assert remaining.index == 3  # terminator peeked, not consumed: the old behaviour
 
 
 def test_made_progress():
@@ -338,7 +371,7 @@ def test_made_progress():
     parse_a = literal("a")
     parse_comma = literal(",")
     parse_close = literal("]")
-    list_body = until(parse_close, parse_a, parse_comma)
+    list_body = sepby(parse_a, parse_comma)
 
     # Trailing comma followed by garbage: comma matched (progress), then
     # the element parser fails.
@@ -599,27 +632,49 @@ def test_chainr():
     assert remaining2.index == 0
 
 
-def test_zero_width_separator_regression():
+def test_zero_width_separator_commits_to_nothing():
     """
-    Regression case: a zero-width op/separator (matches without consuming
-    anything) must not make "the mandatory step after it failed" look the
-    same as "there was no next step at all." chainl1/chainr1/sepby1
-    originally gated the *mandatory* follow-on failure on made_progress
-    computed from the position *before* the operator/separator was tried,
-    which happened to work only because every op/separator in the earlier
-    tests consumed something -- a zero-width one exposes that this was
-    the wrong check: once the operator/separator itself has matched, the
-    step after it is a commitment, not an alternative to quietly abandon.
+    Hutton & Meijer: `sepby1 p (return ()) == many1 p`, and likewise a
+    zero-width operator in chainl1/chainr1 is no operator at all. Every
+    step is judged by whether it consumed input, so a separator or
+    operator that matched nothing has committed to nothing, and the
+    element that "follows" it failing just means the sequence is over.
+    (An earlier version gated on "the separator succeeded" instead, which
+    made these combinators unable to succeed on any input with such a
+    separator: see the README's design notes.)
     """
     nat = _int_literal()
+    letter = regex(re.compile(r"[a-z]"))
     zero_width_op = adapt(lambda _: (lambda a, b: a + b), literal(""))
     zero_width_sep = literal("")
 
     r1 = chainl1(nat, zero_width_op)(start_of("1x"))
-    assert r1.is_error(), r1
+    assert r1.is_success(), r1
+    assert r1.get_value()[0] == 1 and r1.get_value()[1].index == 1
 
     r2 = chainr1(nat, zero_width_op)(start_of("1x"))
-    assert r2.is_error(), r2
+    assert r2.is_success(), r2
+    assert r2.get_value()[0] == 1 and r2.get_value()[1].index == 1
 
     r3 = sepby1(nat, zero_width_sep)(start_of("1x"))
-    assert r3.is_error(), r3
+    assert r3.is_success(), r3
+    assert r3.get_value()[0].slice() == [1]
+
+    # sepby1 p (return ()) == many1 p, on inputs with several elements
+    for src in ["abc", "ab1", "a", ""]:
+        a = sepby1(letter, zero_width_sep)(start_of(src))
+        b = one_or_more(letter)(start_of(src))
+        assert a.is_success() == b.is_success(), src
+        if a.is_success():
+            assert [x.slice() for x in a.get_value()[0].slice()] == [x.slice() for x in b.get_value()[0].slice()]
+            assert a.get_value()[1].index == b.get_value()[1].index
+
+    # An optional separator (zero-width when absent) is usable, and a
+    # trailing separator still commits once it has consumed input.
+    opt_comma = regex(re.compile(r",?"))
+    r4 = sepby1(nat, opt_comma)(start_of("1,2 3"))
+    assert r4.is_success()
+    assert r4.get_value()[0].slice() == [1, 2]
+    r5 = sepby1(nat, opt_comma)(start_of("1,2,"))
+    assert r5.is_error()
+    assert r5.get_error().offset[0] == 4

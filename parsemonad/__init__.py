@@ -1,5 +1,6 @@
+import warnings
 from collections.abc import Generator, Sized
-from typing import Callable, Dict, Generic, List, Optional, TypeVar, Tuple, Union
+from typing import Any, Callable, Dict, Generic, Iterator, List, NamedTuple, Optional, Set, Type, TypeVar, Tuple, Union
 
 __all__ = [
     # core types
@@ -10,12 +11,20 @@ __all__ = [
     # array/sequence primitives
     "matches", "match_one", "match_while", "match_until",
     "BoundedArray", "BoundedObject",
+    # value specs
+    "is_a", "keys",
     # generic combinators
     "chain", "either", "zero_or_more", "one_or_more", "optional",
-    "until", "between", "entire", "eof", "adapt", "label", "lazy", "uncurry",
+    "many_till", "between", "entire", "reparse", "Reparsed", "kind", "source_span", "eof", "adapt", "label", "lazy", "uncurry",
+    # deferred building
+    "Span", "Node", "force", "children", "walk", "select",
     "sepby1", "sepby", "chainl1", "chainl", "chainr1", "chainr",
+    # context (reader monad)
+    "get_context", "with_context",
     # diagnostics
     "format_error", "format_result", "repl",
+    # deprecated: see "Deprecated combinators" in the README
+    "until",
 ]
 
 ############
@@ -64,6 +73,15 @@ def uncurry(f):
 # combinators to know how to compute one. Combinators only ever compare or
 # pass through this pair of ints, never inspect XS itself.
 Offset = Tuple[int, int]
+
+# The absolute [start, end) range of the backing sequence that one parser
+# call consumed: `start` is the Position it began at, `end` the Position it
+# returned. Structurally the same pair of ints as Offset, but a different
+# thing -- Offset is "from here to the end of the input" and is only used
+# to report where an error happened; a Span is a genuine extent of input,
+# and it is what every Node records about the rule that produced it. A
+# parser that consumed nothing has a Span of (i, i).
+Span = Tuple[int, int]
 
 class ParseError(Exception):
     """
@@ -121,10 +139,19 @@ class ParseResult(Generic[A, XS]):
         if self.is_error():
             return self.v  # type: ignore
         raise ValueError("Not an error")
-    def get_value(self) -> Tuple[A, 'Position[XS]']:
+    def get_tree(self) -> Tuple[A, 'Position[XS]']:
+        """
+        The raw value and the remaining Position. The raw value of a parse
+        that used `adapt` is a tree of Nodes, every build still deferred:
+        see `force`, `children` and `select`.
+        """
         if self.is_success():
             return self.v, self.remaining  # type: ignore
         raise ValueError("Not a success")
+    def get_value(self) -> Tuple[Any, 'Position[XS]']:
+        """The built value and the remaining Position: `get_tree` with every deferred build performed."""
+        v, remaining = self.get_tree()
+        return force(v), remaining
     def __repr__(self) -> str:
         if self.is_success():
             return f"ParseSuccess:{self.v})"
@@ -152,9 +179,17 @@ class Store(Generic[BXS]):
     makes two Positions comparable at all (see Position.__eq__). Two
     Store instances are never compared to each other -- there's exactly
     one per parse, constructed once at the entry point (see start_of).
+
+    A staged parse has one Store per stage: `reparse` makes the next
+    stage's Store from the value the stage before it produced, and
+    records that Store as `parent`. So from any Store the chain of
+    inputs leads back to the original, and a view of an earlier stage's
+    input can be parsed in place over the Store that holds it.
     """
-    def __init__(self, data: BXS):
+    def __init__(self, data: BXS, parent: Optional['Store'] = None):
         self.data = data
+        self.parent = parent
+
     def __len__(self) -> int:
         return len(self.data)
     def slice(self, lo: int, hi: int) -> BXS:
@@ -171,31 +206,36 @@ class Position(Generic[BXS]):
     equality of the underlying data) -- comparing Positions from unrelated
     parses is a programming error, not a meaningful "false."
 
-    Deliberately a point (just `index`), not a span: nothing in this
-    library narrows a live cursor to a sub-window mid-parse. Narrowing
-    only ever happens to *values* returned from a successful parse (e.g. a
-    regex match's span becoming a BoundedString), which is a separate
-    concern this type doesn't cover.
+    `end` is where the input stops for this parse: the Store's length
+    normally, or less when `reparse` runs an inner grammar over a window
+    of the outer input in place. Every primitive reads its input bound
+    from `end`, never from the Store's length, so a parse inside a window
+    sees end-of-input at the window's edge while its Positions, spans and
+    error offsets stay in the Store's own coordinates.
     """
-    def __init__(self, store: Store[BXS], index: int):
-        if index < 0 or index > len(store):
+    def __init__(self, store: Store[BXS], index: int, end: Optional[int] = None):
+        if end is None:
+            end = len(store)
+        if not (0 <= index <= end <= len(store)):
             raise ValueError("Position index out of range for its Store")
         self.store = store
         self.index = index
+        self.end = end
     def advance(self, n: int) -> 'Position[BXS]':
-        return Position(self.store, self.index + n)
+        return Position(self.store, self.index + n, self.end)
     def remaining_len(self) -> int:
-        return len(self.store) - self.index
+        return self.end - self.index
     def __eq__(self, other: object) -> bool:
         return (isinstance(other, Position)
                 and self.store is other.store
                 and self.index == other.index)
     def __repr__(self) -> str:
-        return f"Position({self.index}/{len(self.store)})"
+        return f"Position({self.index}/{self.end})"
 
 def start_of(data: BXS) -> Position[BXS]:
     """Wraps raw data in a fresh Store and returns a Position at its start -- the usual way to begin a parse."""
     return Position(Store(data), 0)
+
 
 #############################
 # String matching Functions #
@@ -232,10 +272,6 @@ class BoundedString:
         return self.s.startswith(prefix, self.start, self.end)
     def __repr__(self) -> str:
         return f"BoundedStr {self.start}:{self.end} '{self.slice()[0:10]}...'"
-    def __add__(self, other: 'BoundedString') -> 'BoundedString':
-        a = self.slice()
-        b = other.slice()
-        return BoundedString(a + b)
     def __str__(self) -> str:
         return self.slice()
 
@@ -264,7 +300,7 @@ def literal(expected: str
     On mismatch, returns an error message and consumes no input.
     """
     def parses_literal(p: Position[str]) -> ParseResult[BoundedString, str]:
-        if p.store.data.startswith(expected, p.index, len(p.store)):
+        if p.store.data.startswith(expected, p.index, p.end):
             selected = BoundedString(p.store.data, p.index, p.index + len(expected))
             return ParseResult(selected, p.advance(len(expected)))
         return ParseResult(ParseError(f'Expected "{expected}"', (p.index, len(p.store))), remaining=p)
@@ -283,7 +319,7 @@ def regex_match(pat: re.Pattern,
     if pat.pattern.startswith('^'):
         pass # raise ValueError("Regex pattern should not start with '^', it is implicit.")
     def parses_regex_match(p: Position[str]) -> ParseResult[re.Match, str]:
-        m = pat.match(p.store.data, p.index, len(p.store))
+        m = pat.match(p.store.data, p.index, p.end)
         if m:
             return ParseResult(m, p.advance(m.end() - p.index))
         return ParseResult(ParseError(f"Regex '{pat.pattern}' did not match.", (p.index, len(p.store))), p)
@@ -304,7 +340,7 @@ def regex(pat: re.Pattern,
         result = match_parser(p)
         if result.is_error():
             return ParseResult(result.get_error(), p)
-        m, remaining = result.get_value()
+        m, remaining = result.get_tree()
         start, end = m.span(group)
         return ParseResult(BoundedString(p.store.data, start, end), remaining)
     return parses_regex
@@ -342,10 +378,6 @@ class BoundedArray(Generic[T]):
         return left, right
     def __repr__(self) -> str:
         return f"[{self.start}:{self.end}]({str(self.slice())})"
-    def __add__(self, other: 'BoundedArray[T]') -> 'BoundedArray[T]':
-        a = self.slice()
-        b = other.slice()
-        return BoundedArray(a + b)
     def __str__(self) -> str:
         return str(self.slice())
     def __getitem__(self, index):
@@ -368,7 +400,7 @@ class BoundedArray(Generic[T]):
 def match_while(pred: Callable[[T], bool]) -> Callable[[Position[List[T]]], ParseResult[BoundedArray[T], List[T]]]:
     def parses_while(p: Position[List[T]]) -> ParseResult[BoundedArray[T], List[T]]:
         n = 0
-        while p.index + n < len(p.store) and pred(p.store.data[p.index + n]):
+        while p.index + n < p.end and pred(p.store.data[p.index + n]):
             n += 1
         matched = BoundedArray(p.store.data, p.index, p.index + n)
         return ParseResult(matched, p.advance(n))
@@ -381,7 +413,7 @@ def match_until(
 ) -> Callable[[Position[List[A]]], ParseResult[BoundedArray[A], List[A]]]:
     def parses_until(p: Position[List[A]]) -> ParseResult[BoundedArray[A], List[A]]:
         acc = initial()
-        remaining_len = len(p.store) - p.index
+        remaining_len = p.remaining_len()
         for n in range(remaining_len):
             a = p.store.data[p.index + n]
             acc = reducer(acc, a)
@@ -453,6 +485,57 @@ class BoundedObject(Generic[K, V]):
         for k, v in self.obj.items():
             yield k
 
+################
+# Value Specs  #
+################
+# A dict's keys aren't a sequence -- there's no Position to walk a cursor
+# through, no "next token," nothing to backtrack over -- so the
+# Position-threading combinators above don't apply. What still carries
+# over is ParseError's .cause chain: a spec here is Callable[[Any], A]
+# that raises ParseError (with chained .cause) instead of returning
+# ParseResult, since there's no remaining Position to hand back. This is
+# clojure.spec's s/keys: validate a fixed, known set of keys directly
+# against a dict, order-independent -- a different job from BoundedObject
+# above, which is the s/map-of analogue for an open-ended, homogeneous
+# sequence of entries.
+
+def is_a(t: Type[A]) -> Callable[[Any], A]:
+    """A value-level spec: the value itself, if isinstance(v, t), else a ParseError."""
+    def spec(v: Any) -> A:
+        if not isinstance(v, t):
+            raise ParseError(f"expected {t.__name__}, got {v!r}", (0, 0))
+        return v
+    spec.__name__ = t.__name__
+    return spec
+
+def keys(name: str,
+         req: Dict[str, Callable[[Any], Any]],
+         opt: Dict[str, Callable[[Any], Any]] = {},
+         ) -> Callable[[Any], Dict[str, Any]]:
+    """
+    clojure.spec's s/keys: every key in req must be present in the dict
+    and pass its spec; keys in opt are checked only if present. The
+    (0, 0) offset on every ParseError here is a deliberate stand-in for
+    "no position" -- a dict has no source text for format_error's caret
+    math, so only ParseError.cause is meaningful for a spec failure, not
+    format_error/format_result (both string-only).
+    """
+    def spec(d: Any) -> Dict[str, Any]:
+        if not isinstance(d, dict):
+            raise ParseError(f"{name}: expected a dict, got {d!r}", (0, 0))
+        out = {}
+        for k, value_spec in {**req, **opt}.items():
+            if k not in d:
+                if k in req:
+                    raise ParseError(f"{name}: missing required key {k!r}", (0, 0))
+                continue
+            try:
+                out[k] = value_spec(d[k])
+            except ParseError as e:
+                raise ParseError(f"{name}: bad value for {k!r}", (0, 0), cause=e) from e
+        return out
+    return spec
+
 #######################
 # Generic Combinators #
 #######################
@@ -511,7 +594,7 @@ def chain(
             result = parser(current)
             if result.is_error():
                 return ParseResult(result.get_error(), p)
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             results.append(value)
             current = remaining
         combined = tuple(results)
@@ -655,7 +738,7 @@ def entire(
             result = parser(p)
             if result.is_error():
                 return ParseResult(result.get_error(), p)
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             if remaining.remaining_len() != 0:
                 # Every Position has a real absolute offset via offset_of,
                 # so entire() doesn't need a relative-to-remainder
@@ -663,6 +746,154 @@ def entire(
                 return ParseResult(ParseError(f"Expected to consume all input, but {remaining.remaining_len()} items remain.", offset_of(remaining)), p)
             return ParseResult(value, remaining)
         return parses_entire
+
+
+def _rebase_error(err: ParseError, to_outer: Callable[[int], int], end: int, annotate: bool) -> ParseError:
+    """
+    Copies `err`'s chain with every frame's offset moved to the outer
+    Store by `to_outer`. With `annotate`, the deepest frame's message
+    keeps its own offset, for when `to_outer` cannot place it precisely.
+    """
+    frames: List[ParseError] = []
+    e: Optional[ParseError] = err
+    while e is not None:
+        frames.append(e)
+        e = e.cause
+    rebuilt: Optional[ParseError] = None
+    for f in reversed(frames):
+        msg = f.error
+        if rebuilt is None and annotate:
+            msg = f"{msg} (at offset {f.offset[0]} of the reparsed text)"
+        rebuilt = ParseError(msg, (to_outer(f.offset[0]), end), rebuilt, f.generic)
+    assert rebuilt is not None
+    return rebuilt
+
+
+def reparse(
+        derive: Callable[[A], D],
+        inner: Callable[[Position[D]], ParseResult[B, D]],
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        locate: Optional[Callable[[D, int], int]] = None,
+        ) -> Callable[[Position[BXS]], ParseResult['Reparsed', BXS]]:
+    """
+    Runs `parser`, then runs `inner` over `derive(value)`, and gives
+    `Reparsed(outer=value, inner=inner_value)`. This is two-stage
+    parsing as one rule: a lexer feeding a parser, or a line-oriented
+    block grammar whose blocks' text is parsed again by a character-
+    oriented inline grammar. Written as a rule rather than as a call
+    inside a builder, the second stage's Nodes hang under the first
+    stage's in the parse tree, are found by `children`/`select`, and are
+    forced with it.
+
+    `derive` receives `parser`'s raw value; use `force` on it if it holds
+    Nodes. It returns the input for `inner`. If that is a view of the
+    outer input (a BoundedString or BoundedArray over the same data, as
+    a regex group or a consumed token is), `inner` runs in place, over
+    that window of the same Store: its Nodes' spans and its errors are
+    in the outer coordinates already, and no `locate` is needed.
+    Otherwise (a lexer's token list, say) `inner` runs over a fresh
+    Store of the derived input.
+
+    The inner Nodes' spans are in the derived Store's coordinates, and
+    their `.store` says which Store that is. `inner` need not consume
+    all of the derived input; wrap it in `entire` if it must.
+
+    If `inner` fails over a fresh Store, its offsets are into that Store
+    and mean nothing in the outer one, so the failure is re-based.
+    `locate(derived, i)` gives the outer index for derived index `i`,
+    and every frame is placed by it. When the derived input is a list of
+    Nodes (a lexer's tokens), the default `locate` is where token `i`
+    begins, by `source_span`. Otherwise, without `locate`, every frame
+    is placed at `parser`'s start and the deepest frame's message keeps
+    the inner offset.
+    """
+    def parses_reparse(p: Position[BXS]) -> ParseResult['Reparsed', BXS]:
+        result = parser(p)
+        if result.is_error():
+            return result
+        value, remaining = result.get_tree()
+        derived = derive(value)
+        if isinstance(derived, (BoundedString, BoundedArray)):
+            # A window of an input already parsed: this stage's, or an
+            # earlier stage's reached through the Nodes in `value`. Parse
+            # it in place, over that Store. The inner Nodes and any error
+            # are in that input's coordinates already.
+            store = _store_over(_backing(derived), p.store)
+            inner_result = inner(Position(store, derived.start, derived.end))
+            if inner_result.is_error():
+                return ParseResult(inner_result.get_error(), p)
+            inner_value, _ = inner_result.get_tree()
+            return ParseResult(Reparsed(value, inner_value), remaining)
+        store = Store(derived, parent=p.store)
+        inner_result = inner(Position(store, 0))
+        if inner_result.is_error():
+            err = inner_result.get_error()
+            where = locate
+            if where is None and isinstance(derived, list) and derived and all(isinstance(t, Node) for t in derived):
+                where = _locate_tokens
+            if where is None:
+                rebased = _rebase_error(err, lambda i: p.index, len(p.store), annotate=True)
+            else:
+                rebased = _rebase_error(err, lambda i: where(derived, i), len(p.store), annotate=False)
+            return ParseResult(rebased, p)
+        inner_value, _ = inner_result.get_tree()
+        return ParseResult(Reparsed(value, inner_value), remaining)
+    return parses_reparse
+
+class Reparsed(NamedTuple):
+    """What `reparse` gives: the first stage's value and the second's."""
+    outer: Any
+    inner: Any
+
+def _locate_tokens(tokens: List['Node'], i: int) -> int:
+    """Where index `i` of a token list is in the source the tokens are over."""
+    if i < len(tokens):
+        return source_span(tokens[i])[0]
+    return source_span(tokens[-1])[1] if tokens else 0
+
+def kind(name: str) -> Callable[[Position[List['Node']]], ParseResult['Node', List['Node']]]:
+    """
+    Over a list of Nodes (an earlier stage's tokens or lines), matches
+    one Node that a `label(name, ...)` rule produced, and gives it.
+    """
+    def is_kind(tok: Any) -> bool:
+        return isinstance(tok, Node) and name in tok.names
+    is_kind.__name__ = f"a {name!r} token"
+    return matches(is_kind)
+
+def source_span(node: 'Node') -> 'Span':
+    """
+    Where a Node is in the original input, whichever stage made it. A
+    Node parsed in place, or over the input itself, spans itself. A Node
+    over a list of earlier Nodes (a parser over a lexer's tokens, a block
+    grammar over lines) spans from the first Node it consumed to the
+    last, in their source, recursively. A Node that consumed nothing
+    spans the point where the next Node begins.
+    """
+    lo, hi = node.span
+    data = node.store.data
+    if isinstance(data, list) and data and all(isinstance(t, Node) for t in data):
+        if hi > lo:
+            return (source_span(data[lo])[0], source_span(data[hi - 1])[1])
+        return (_locate_tokens(data, lo),) * 2
+    return (lo, hi)
+
+def _backing(view: Any) -> Any:
+    """The sequence a BoundedString/BoundedArray is a window of."""
+    return view.s if isinstance(view, BoundedString) else view.l
+
+def _store_over(data: Any, store: Store) -> Store:
+    """
+    The Store holding `data`: this one, or an ancestor of it. A window
+    of an input no stage parsed gets a fresh Store.
+    """
+    st: Optional[Store] = store
+    while st is not None:
+        if st.data is data:
+            return st
+        st = st.parent
+    return Store(data)
+
 
 def eof(p: Position[BXS]) -> ParseResult[None, BXS]:
     """
@@ -717,7 +948,7 @@ def zero_or_more(
                 if made_progress(current, err):
                     return ParseResult(err, p)
                 break
-            value, remaining = result.get_value()
+            value, remaining = result.get_tree()
             if remaining == current:
                 # Parser matched but didn't consume anything. Position
                 # defines __eq__ (same Store, same index), so this is a
@@ -753,7 +984,7 @@ def one_or_more(
         result = pzom(p)
         if result.is_error():
             return result # a failure with real progress from zero_or_more; propagate as-is.
-        value, remaining = result.get_value()
+        value, remaining = result.get_tree()
         if len(value) == 0:
             return ParseResult(ParseError("Expected one or more matches, got zero.", offset_of(p)), p)
         return ParseResult(value, remaining)
@@ -788,24 +1019,166 @@ def optional(
         return ParseResult(bottom(), p)
     return parse_optional
 
-# TODO adapt adapts the value part only, not the ParseResult parts. Make another version that adapts the whole ParseResult?
+#####################
+# Deferred building #
+#####################
+# `adapt` does not call its builder. It returns a Node: the builder, the
+# value the wrapped parser produced, and the Span of input the rule
+# consumed. Since `chain` returns tuples of its parts' values and the
+# repetition combinators return arrays of them, the raw result of a parse
+# is a tree of Nodes down to the BoundedString leaves, which are views
+# onto the input: a concrete syntax tree mirroring the grammar, with a
+# position at every rule and nothing discarded. `force` is the fold that
+# performs the builds, children first, giving the value the grammar's
+# builders describe. Until then the tree is there to be looked at.
+
+class Node(Generic[A]):
+    """
+    A build that has not happened yet. `bld` is the builder `adapt` was
+    given, `value` is what the wrapped parser produced (it may contain
+    Nodes from inner adapts), `span` is the [start, end) range of the Store
+    the rule consumed, `store` is that Store, and `names` are the names of
+    the `label`s directly around this rule, innermost first (empty for an
+    unlabelled rule). `force(node)` performs the build and caches it;
+    `node.span`, `node.text()` and the structure under `node.value` are
+    available without building anything.
+    """
+    __slots__ = ("bld", "value", "span", "store", "names", "_built")
+    _UNBUILT = object()
+
+    def __init__(self, bld: Callable[[Any], A], value: Any, span: Span, store: Store, names: Tuple[str, ...] = ()):
+        self.bld = bld
+        self.value = value
+        self.span = span
+        self.store = store
+        self.names = names
+        self._built = Node._UNBUILT
+
+    @property
+    def name(self) -> Optional[str]:
+        """The innermost label's name, or None for an unlabelled rule."""
+        return self.names[0] if self.names else None
+
+    def text(self) -> Any:
+        """The input this rule consumed, as a slice of the Store's data."""
+        return self.store.data[self.span[0]:self.span[1]]
+
+    def force(self) -> A:
+        return force(self)
+
+    def __repr__(self) -> str:
+        tag = "/".join(self.names) if self.names else getattr(self.bld, "__name__", "adapt")
+        return f"Node({tag!s} {self.span[0]}:{self.span[1]})"
+
+
+def _identity(v):
+    return v
+
+
+def force(x: Any) -> Any:
+    """
+    Performs every deferred build in `x`: a Node becomes its builder
+    applied to its forced value (cached on the Node); the tuples, lists,
+    arrays and dicts the combinators produce are rebuilt around their
+    forced contents; anything else is returned as is. A value containing
+    no Nodes is returned unchanged, same object.
+    """
+    if isinstance(x, Node):
+        if x._built is Node._UNBUILT:
+            x._built = x.bld(force(x.value))
+        return x._built
+    if isinstance(x, tuple):
+        forced = tuple(force(v) for v in x)
+        if all(a is b for a, b in zip(forced, x)):
+            return x
+        return type(x)(*forced) if hasattr(x, "_fields") else forced
+    if isinstance(x, list):
+        forced = [force(v) for v in x]
+        return x if all(a is b for a, b in zip(forced, x)) else forced
+    if isinstance(x, BoundedArray):
+        forced = [force(v) for v in x.l]
+        return x if all(a is b for a, b in zip(forced, x.l)) else BoundedArray(forced, x.start, x.end)
+    if isinstance(x, dict):
+        forced = {k: force(v) for k, v in x.items()}
+        return x if all(forced[k] is v for k, v in x.items()) else forced
+    return x
+
+
+def _nodes_in(x: Any) -> List[Node]:
+    if isinstance(x, Node):
+        return [x]
+    if isinstance(x, (tuple, list)):
+        return [n for v in x for n in _nodes_in(v)]
+    if isinstance(x, BoundedArray):
+        return _nodes_in(x.slice())
+    if isinstance(x, dict):
+        return _nodes_in(list(x.values()))
+    return []
+
+
+def _named_in(nodes: List[Node]) -> List[Node]:
+    out: List[Node] = []
+    for n in nodes:
+        out += [n] if n.names else _named_in(_nodes_in(n.value))
+    return out
+
+
+def children(node: Node) -> List[Node]:
+    """
+    The labelled Nodes directly under `node`, in source order. Unlabelled
+    Nodes (the adapts inside `tok`, punctuation, a builder that only
+    reshapes a tuple) are looked through: their labelled descendants are
+    `node`'s children. Labelled rules are the structure of the tree; the
+    rest is plumbing, still there under `node.value` for anyone debugging
+    a grammar.
+    """
+    return _named_in(_nodes_in(node.value))
+
+
+def walk(node: Node) -> Iterator[Node]:
+    """`node` and every labelled Node below it, depth first, in source order."""
+    yield node
+    for child in children(node):
+        yield from walk(child)
+
+
+def select(node: Node, *names: str) -> List[Node]:
+    """
+    The Nodes below `node` matching a path of label names, in source order.
+    Each name matches a labelled descendant (not only a child) of the
+    previous match, like XPath's `//`: `select(tree, "object", "string")`
+    gives every string anywhere inside an object. A Node with several
+    labels matches any of them.
+    """
+    found = [node]
+    for name in names:
+        seen: Set[int] = set()
+        step: List[Node] = []
+        for n in found:
+            for d in walk(n):
+                if d is not n and name in d.names and id(d) not in seen:
+                    seen.add(id(d))
+                    step.append(d)
+        found = step
+    return found
+
+
 def adapt(
         bld: Callable[[A], B],
         parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
-        ) -> Callable[[Position[BXS]], ParseResult[B, BXS]]:
+        ) -> Callable[[Position[BXS]], ParseResult['Node[B]', BXS]]:
     """
     Returns a parser that wraps an input consuming-parser.
     If the input parser fails, return its error.
-    If the input parser succeeds applies `bld` to its output and
-    returns the result along with the remaining input.
+    If the input parser succeeds, returns a Node that will apply `bld` to
+    its output when forced (see `force`), along with the remaining input.
     """
-    def parses_adapt(p: Position[BXS]) -> ParseResult[B, BXS]:
+    def parses_adapt(p: Position[BXS]) -> ParseResult['Node[B]', BXS]:
         result = parser(p)
         if result.is_error():
             return ParseResult(result.get_error(), p)
-        value, remaining = result.get_value()
-        built = bld(value)
-        return ParseResult(built, remaining)
+        value, remaining = result.get_tree()
+        return ParseResult(Node(bld, value, (p.index, remaining.index), p.store), remaining)
     return parses_adapt
 
 def label(
@@ -847,7 +1220,11 @@ def label(
             cause = None if child.generic else child
             wrapped = ParseError(f"Failed to parse {name}", offset_of(p), cause=cause)
             return ParseResult(wrapped, p)
-        return result
+        value, remaining = result.get_tree()
+        if isinstance(value, Node):
+            value.names = value.names + (name,)
+            return result
+        return ParseResult(Node(_identity, value, (p.index, remaining.index), p.store, names=(name,)), remaining)
     return parses_label
 
 def lazy(get_parser: Callable[[], Callable[[Position[BXS]], ParseResult[A, BXS]]]
@@ -857,38 +1234,91 @@ def lazy(get_parser: Callable[[], Callable[[Position[BXS]], ParseResult[A, BXS]]
         return get_parser()(p)
     return parse_lazy
 
+##################################
+# Context (a reader-monad layer) #
+##################################
+# Every combinator above only ever receives a Position -- how far a
+# parse has gotten -- with no way for an inner parser to know anything
+# about the caller that invoked it. That's fine for context-free
+# grammars, but some real grammars are only ambiguous *because* of that:
+# e.g. one parser (say, a "bold" span looking for a closing "**") calling
+# a more general inner parser (any "inline span") that has no way to
+# know it should leave the outer parser's own closing delimiter alone.
+#
+# Hutton & Meijer solve exactly this class of problem (via Gofer's
+# indentation-sensitive offside rule, section 8 of the paper this
+# library descends from -- see the README's Design notes) with a second,
+# independent monad layered over the parser monad: a *reader*, carrying
+# a piece of state that can be read (`env`) but is only ever changed by
+# an enclosing combinator temporarily rescoping it for one inner parser
+# (`setenv`), never by the parser itself. `get_context`/`with_context`
+# below are that same shape, implemented as a stack live only for the
+# duration of a single top-level parse rather than as a second monad
+# threaded through every combinator's type -- so no existing combinator
+# above had to change shape to gain this.
+_context_stack: List[Any] = []
+
+def get_context(default: Any = None) -> Any:
+    """
+    Returns the innermost context established by an enclosing
+    `with_context`, or `default` if no `with_context` is currently
+    active. This is `env` in Hutton & Meijer's terms: read-only from
+    here -- only `with_context` ever pushes a new value.
+    """
+    if not _context_stack:
+        return default
+    return _context_stack[-1]
+
+def with_context(
+        ctx: Any,
+        parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+        ) -> Callable[[Position[BXS]], ParseResult[A, BXS]]:
+    """
+    Returns a parser that runs `parser` with `ctx` as the innermost
+    context `get_context` will see, for the extent of that one call --
+    this is `setenv` in Hutton & Meijer's terms. Always pops back to the
+    enclosing context afterward, success or failure, so a failed or
+    partial inner parse can never leak its context outward.
+
+    A grammar rule (e.g. `bold`) uses this to scope a piece of
+    information down into the *general* parsers it calls (e.g.
+    `inline_atom`) without those parsers needing to know about `bold`
+    specifically -- `inline_atom` just calls `get_context()` and reacts
+    if something is there, the same rule working whichever caller set it.
+    """
+    def parses_with_context(p: Position[BXS]) -> ParseResult[A, BXS]:
+        _context_stack.append(ctx)
+        try:
+            return parser(p)
+        finally:
+            _context_stack.pop()
+    return parses_with_context
+
 def until(
     terminator: Callable[[Position[BXS]], ParseResult[B, BXS]],
     element_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
     separator_parser: Optional[Callable[[Position[BXS]], ParseResult[C, BXS]]] = None,
     ) -> Callable[[Position[BXS]], ParseResult[BoundedArray[A], BXS]]:
     """
-    Returns a sized-parser that repeatedly parses `element_parser`
-    (separated by `separator_parser`, if given) until `terminator`
-    matches. `terminator` is only ever peeked at — checked for a match
-    without being consumed — so the caller (typically `between`) is still
-    responsible for actually consuming it afterward.
+    Deprecated. See "Deprecated combinators" in the README for the full
+    account; in short, `until` was two combinators in one, named its
+    terminator without consuming it (so every caller named it a second
+    time), discarded the separators and the terminator, and decided
+    commitment by a flag rather than by position like everything else
+    here. Each use has a direct replacement:
 
-    Unlike `zero_or_more`, which infers "no more elements" from
-    `element_parser` failing, `until` checks for its terminator FIRST, at
-    the top of every iteration, before attempting a separator or element.
-    This means the loop always knows independently whether it's "supposed"
-    to be over, so a failure while trying to parse a separator or element
-    is never ambiguous: if we reached that attempt at all, the terminator
-    had already failed to match, so there really is supposed to be another
-    element here, and the failure is real and always propagates as
-    `until`'s own failure (via `cause`) rather than being silently
-    swallowed. There is no progress distinction to make here — `until`
-    doesn't need `made_progress` at all, unlike
-    `either`/`zero_or_more`/`optional`.
+        until(close, p)            ->  many_till(p, close)   # returns (elements, close_value) and consumes close
+        between(open, until(close, p, sep), close)
+                                   ->  chain(open, sepby(p, sep), close)
 
-    On the first iteration, no separator is required before the first
-    element (only `terminator` is checked). On later iterations, a failing
-    `separator_parser` also just means "no more elements" — same as the
-    terminator not matching, since the terminator is checked first anyway
-    and a missing separator when the terminator hasn't matched is a real
-    error, propagated the same as a missing element would be.
+    The replacements report the same error positions. `until` keeps its
+    old behaviour until it is removed, and warns when constructed.
     """
+    warnings.warn(
+        "parsemonad.until is deprecated: use many_till(p, close) for a run of "
+        "elements up to a closer, or chain(open, sepby(p, sep), close) for a "
+        "separated list. See 'Deprecated combinators' in the README.",
+        DeprecationWarning, stacklevel=2)
     def parses_until(p: Position[BXS]) -> ParseResult[BoundedArray[A], BXS]:
         results: List[A] = []
         current = p
@@ -901,11 +1331,11 @@ def until(
                 sep_result = separator_parser(current)
                 if sep_result.is_error():
                     return ParseResult(sep_result.get_error(), p)
-                _, current = sep_result.get_value()
+                _, current = sep_result.get_tree()
             elem_result = element_parser(current)
             if elem_result.is_error():
                 return ParseResult(elem_result.get_error(), p)
-            value, remaining = elem_result.get_value()
+            value, remaining = elem_result.get_tree()
             if separator_parser is None and remaining == current:
                 # No separator to force progress, and the element matched
                 # without consuming anything: without this guard, the loop
@@ -925,64 +1355,89 @@ def until(
         return ParseResult(BoundedArray(results), current)
     return parses_until
 
+def many_till(
+    element_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
+    end_parser: Callable[[Position[BXS]], ParseResult[B, BXS]],
+    ) -> Callable[[Position[BXS]], ParseResult[Tuple[BoundedArray[A], B], BXS]]:
+    """
+    Returns a parser for zero or more `element_parser`s up to and
+    including `end_parser`, giving `(elements, end_value)`. Parsec's
+    `manyTill p end`:
+
+        manyTill p end = scan
+          where scan = (end >> return []) <|> (do {x <- p; xs <- scan; return (x:xs)})
+
+    `end_parser` is tried first at every position, so an element parser
+    that could also match the closer (a "any character" fallback, say)
+    never gets the chance to swallow it. The closer is consumed and its
+    value returned, so a grammar names it once:
+
+        chain(literal('"'), many_till(string_chunk, literal('"')))
+
+    Once `end_parser` has failed without consuming input there is no
+    alternative left but an element, so an element failure always
+    propagates; there is no quiet stop, the sequence ends only at the
+    closer. An `end_parser` failure that did consume input propagates
+    too, as it would from `either`. An element that matches without
+    consuming anything cannot be repeated to reach the closer and is
+    reported as a failure rather than looping forever.
+    """
+    def parses_many_till(p: Position[BXS]) -> ParseResult[Tuple[BoundedArray[A], B], BXS]:
+        results: List[A] = []
+        current = p
+        while True:
+            end_result = end_parser(current)
+            if end_result.is_success():
+                end_value, remaining = end_result.get_tree()
+                return ParseResult((BoundedArray(results), end_value), remaining)
+            end_err = end_result.get_error()
+            if made_progress(current, end_err):
+                return ParseResult(end_err, p)
+            elem_result = element_parser(current)
+            if elem_result.is_error():
+                return ParseResult(elem_result.get_error(), p)
+            value, remaining = elem_result.get_tree()
+            if remaining == current:
+                return ParseResult(ParseError("Made no progress before end of input", offset_of(current)), p)
+            results.append(value)
+            current = remaining
+    return parses_many_till
+
 def sepby1(
     element_parser: Callable[[Position[BXS]], ParseResult[A, BXS]],
     separator_parser: Callable[[Position[BXS]], ParseResult[C, BXS]],
     ) -> Callable[[Position[BXS]], ParseResult[BoundedArray[A], BXS]]:
     """
     Returns a sized-parser that parses one or more `element_parser`s
-    separated by `separator_parser`, whose results are discarded. Fails if
-    the first element doesn't match; otherwise keeps matching
-    `separator_parser` then `element_parser` pairs until one of them fails
-    without progress (see `made_progress`) -- at which point the sequence
-    is over and the elements matched so far are returned successfully,
-    rewound to just past the last successful element.
+    separated by `separator_parser`, whose results are discarded. From
+    Hutton & Meijer section 4.2:
 
-    Unlike `until`, there is no terminator to peek at first, so `sepby1`
-    can't distinguish "no more separators" from "a separator was found but
-    the terminator I'd stop at hasn't shown up yet" the way `until` can --
-    it simply stops at the first place a `separator_parser`-then-
-    `element_parser` attempt doesn't pan out. This is the right tool for a
-    separated sequence with nothing else to look for after it (e.g. inside
-    `between(...)`, or at the end of input); if there's a specific
-    terminator token to check for, prefer `until`, which can tell a
-    genuine end from a malformed continuation and propagate the latter as
-    a real error instead of silently stopping short.
+        sepby1 p sep = do {x <- p; xs <- many (do {sep; p}); return (x:xs)}
 
-    A separator failure without progress ends the sequence quietly (an
-    ordinary "no more separators"). But once a separator has matched, the
-    element that must follow it is mandatory: its failure always
-    propagates, regardless of whether that element's own parse attempt
-    made progress by itself -- otherwise a zero-width `separator_parser`
-    (one that matches without consuming anything) would make a genuine
-    "malformed element after a valid separator" indistinguishable from
-    "no more separators," the exact ambiguity `sepby1`/`until` exist to
-    resolve correctly (see `until`'s docstring for the original version of
-    this problem, with `separated_by`).
+    and it is implemented as exactly that composition over `chain` and
+    `zero_or_more`, so it inherits their judgement of every attempt: a
+    `sep`-then-`p` step that fails without consuming input ends the
+    sequence quietly (an ordinary "no more elements"), and one that fails
+    after consuming input (a separator was matched and the element after
+    it was malformed) propagates as a real error. A zero-width separator
+    therefore commits to nothing, and `sepby1(p, literal(""))` is
+    `one_or_more(p)`, as in the paper.
+
+    With a specific closing token after the sequence, write the paper's
+    `bracket`: `chain(open, sepby(p, sep), close)`. The closer fails at the
+    first position the sequence could not continue from, which is the
+    same error position the deprecated `until` reported.
+
+    To keep the separators as well, write the composition directly:
+    `chain(p, zero_or_more(chain(sep, p)))`.
     """
+    both = chain(element_parser, zero_or_more(chain(separator_parser, element_parser)))
     def parses_sepby1(p: Position[BXS]) -> ParseResult[BoundedArray[A], BXS]:
-        first_result = element_parser(p)
-        if first_result.is_error():
-            return ParseResult(first_result.get_error(), p)
-        first_value, current = first_result.get_value()
-        results: List[A] = [first_value]
-        while True:
-            attempt_start = current
-            sep_result = separator_parser(current)
-            if sep_result.is_error():
-                err = sep_result.get_error()
-                if made_progress(attempt_start, err):
-                    return ParseResult(err, p)
-                break
-            _, after_sep = sep_result.get_value()
-            elem_result = element_parser(after_sep)
-            if elem_result.is_error():
-                # Mandatory once the separator matched -- always propagate
-                # (see docstring).
-                return ParseResult(elem_result.get_error(), p)
-            value, current = elem_result.get_value()
-            results.append(value)
-        return ParseResult(BoundedArray(results), current)
+        result = both(p)
+        if result.is_error():
+            return result
+        (first, more), remaining = result.get_tree()
+        return ParseResult(BoundedArray([first] + [e for _, e in more.slice()]), remaining)
     return parses_sepby1
 
 def sepby(
@@ -1029,7 +1484,10 @@ def chainl1(
     associatively using the combining function each `op` match returns --
     `p1 op1 p2 op2 p3` becomes `op2(op1(p1, p2), p3)`, exactly the shape
     a left-associative binary operator (`+`, `-`, function application)
-    needs. From Hutton & Meijer, "Monadic Parser Combinators," section 4.3.
+    needs. From Hutton & Meijer, "Monadic Parser Combinators," section 4.3:
+
+        chainl1 p op = p >>= rest
+          where rest x = (do {f <- op; y <- p; rest (f x y)}) +++ return x
 
     `op` returning a *function* rather than e.g. an operator symbol is
     what lets this fold immediately instead of building an intermediate
@@ -1037,42 +1495,21 @@ def chainl1(
     typically `op` is `adapt(lambda _: operator.add, literal("+"))` or
     similar, discarding the matched token and keeping only what it means.
 
-    Stops (without failing `chainl1` itself) the first time `op` fails
-    without progress (see `made_progress`) -- an ordinary "no more
-    operators" end of the chain. But once `op` has matched, the operand
-    that must follow it is mandatory: its failure always propagates,
-    regardless of whether that operand's own parse attempt made progress
-    by itself. `made_progress` is the right question for "should I try a
-    different alternative here" (deciding whether the chain is over), but
-    the operand after a matched operator isn't an alternative to fall back
-    from -- it's a commitment `op` already made, the same way a later step
-    in a `chain` is a commitment once an earlier step has succeeded. (A
-    zero-width `op` that matches without consuming anything would
-    otherwise make this indistinguishable from "no more operators" if
-    checked the same way.)
+    Each step is the sequence `chain(op, p)`, judged the way `either` and
+    `zero_or_more` judge any attempt: if it fails without consuming input
+    the chain is over and the fold so far is the result; if it fails after
+    consuming input (an operator was matched and the operand after it was
+    malformed) the failure propagates. That is the paper's `+++` with
+    `first`, and it means a zero-width `op` commits to nothing, so
+    `chainl1(p, op)` with an `op` that always matches without consuming is
+    just `one_or_more(p)` folded.
     """
-    def parses_chainl1(p_pos: Position[BXS]) -> ParseResult[A, BXS]:
-        first_result = p(p_pos)
-        if first_result.is_error():
-            return ParseResult(first_result.get_error(), p_pos)
-        acc, current = first_result.get_value()
-        while True:
-            attempt_start = current
-            op_result = op(current)
-            if op_result.is_error():
-                err = op_result.get_error()
-                if made_progress(attempt_start, err):
-                    return ParseResult(err, p_pos)
-                break
-            f, after_op = op_result.get_value()
-            operand_result = p(after_op)
-            if operand_result.is_error():
-                # Mandatory once `op` matched -- always propagate (see docstring).
-                return ParseResult(operand_result.get_error(), p_pos)
-            operand, current = operand_result.get_value()
-            acc = f(acc, operand)
-        return ParseResult(acc, current)
-    return parses_chainl1
+    def fold_left(parts):
+        acc, rest = parts
+        for f, y in rest.slice():
+            acc = f(acc, y)
+        return acc
+    return adapt(fold_left, chain(p, zero_or_more(chain(op, p))))
 
 def chainl(
     p: Callable[[Position[BXS]], ParseResult[A, BXS]],
@@ -1099,40 +1536,24 @@ def chainr1(
     Like `chainl1`, but folds right-associatively: `p1 op1 p2 op2 p3`
     becomes `op1(p1, op2(p2, p3))` -- the shape a right-associative binary
     operator (exponentiation, cons-style list construction) needs.
+    Hutton & Meijer section 4.3 write it recursively:
 
-    Implemented directly recursively (per Hutton & Meijer section 4.3)
-    rather than iteratively, since the right fold naturally wants the
-    rightmost operand resolved first.
+        chainr1 p op = p >>= rest
+          where rest x = (do {f <- op; y <- chainr1 p op; return (f x y)}) +++ return x
 
-    Once `op` has matched, the operand that must follow it is mandatory --
-    its failure always propagates, regardless of whether that operand's
-    own parse attempt made progress by itself (see `made_progress`).
-    `made_progress` is the right question for "should I try a different
-    alternative here," but the operand after a matched operator isn't an
-    alternative to fall back from; it's a commitment `op` already made, the
-    same way a later step in a `chain` is a commitment once an earlier
-    step has succeeded.
+    Here it parses the same flat sequence `chainl1` does and folds it from
+    the right when forced, so the `op`-then-operand steps are judged by
+    whether they consumed input exactly as in `chainl1`.
     """
-    def parses_chainr1(pos: Position[BXS]) -> ParseResult[A, BXS]:
-        first_result = p(pos)
-        if first_result.is_error():
-            return ParseResult(first_result.get_error(), pos)
-        x, current = first_result.get_value()
-        op_result = op(current)
-        if op_result.is_error():
-            err = op_result.get_error()
-            if made_progress(current, err):
-                return ParseResult(err, pos)
-            return ParseResult(x, current)
-        f, after_op = op_result.get_value()
-        rest_result = parses_chainr1(after_op)
-        if rest_result.is_error():
-            # Mandatory once `op` matched -- always propagate, not just
-            # when the failure itself made progress (see docstring).
-            return ParseResult(rest_result.get_error(), pos)
-        y, remaining = rest_result.get_value()
-        return ParseResult(f(x, y), remaining)
-    return parses_chainr1
+    def fold_right(parts):
+        x, rest = parts
+        pairs = rest.slice()                       # x f1 y1 f2 y2 ...  ->  f1(x, f2(y1, y2))
+        operands = [x] + [y for _, y in pairs]
+        acc = operands[-1]
+        for (f, _), y in zip(reversed(pairs), reversed(operands[:-1])):
+            acc = f(y, acc)
+        return acc
+    return adapt(fold_right, chain(p, zero_or_more(chain(op, p))))
 
 def chainr(
     p: Callable[[Position[BXS]], ParseResult[A, BXS]],
@@ -1232,7 +1653,7 @@ def repl(parser: Callable[[Position[str]], ParseResult[A, str]], prompt: str = "
         print(format_result(parser, source))
 
 # Cool ideas:
-# 1. bld functions could by lazy, so you only call them when the ParseResult.get_value() is called.
-# 2. We could make the error type polymorphic so you can have richer error types.
-# 3. We could have a better BoundedString printer that shows context around the error.
-# 4. We could have a way to combine errors from multiple parsers, to provide stack trace like info.
+# 1. We could make the error type polymorphic so you can have richer error types.
+# 2. We could have a better BoundedString printer that shows context around the error.
+# 3. We could have a way to combine errors from multiple parsers, to provide stack trace like info.
+# (Lazy bld functions, once the first idea here, are now how adapt works: see "Deferred building".)

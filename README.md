@@ -44,6 +44,18 @@ Failed to parse JSON
      ^
 ```
 
+And a parse does not throw away the input on its way to the value. The
+builders you give `adapt` are not run during the parse: the result is a
+tree of `Node`s, one per rule, each holding its builder, the raw pieces
+the rule matched, and the exact range of input it consumed.
+`get_value()` runs the builders and gives you the value the grammar
+describes; `get_tree()` gives the tree itself, there to be looked at.
+So every parser written with `parsemonad` is also a source map of its
+input, with no provenance code in the grammar at all — the JSON parser
+below can tell you which `2` in `[1, 2, 2]` a value came from, and let
+you edit that one in place (see
+[The parse tree](#the-parse-tree-provenance-for-free)).
+
 ## Install
 
 ```
@@ -88,6 +100,13 @@ point, not threaded by hand through every wrapper.
   language's real stack trace, not a single "parse failed" message.
   `label(name, parser)` adds a named frame at grammar boundaries worth
   naming to a person reading the error (`label("a JSON value", ...)`).
+- **Building is deferred.** `adapt(bld, parser)` does not call `bld`. It
+  returns a `Node` that remembers `bld`, what `parser` matched, and the
+  span of input that was. The raw result of a parse is therefore a
+  concrete syntax tree mirroring the grammar, with a position at every
+  rule and nothing discarded; `get_value()` folds it into the value. The
+  same `label` names that frame an error name the nodes of that tree,
+  so the vocabulary you navigate a parse by is the one you debug it by.
 
 ## Example: a JSON parser in ~30 lines
 
@@ -95,8 +114,8 @@ point, not threaded by hand through every wrapper.
 import re
 from typing import Callable, Dict, List, Union
 from parsemonad import (
-    BoundedString, ParseResult, Position, adapt, between, either, eof, label,
-    lazy, literal, chain, offset_to_location, regex, start_of, until,
+    BoundedString, ParseResult, Position, adapt, chain, either, eof, label,
+    lazy, literal, many_till, offset_to_location, regex, sepby, start_of,
 )
 
 json_null = adapt(lambda _: None, literal("null"))
@@ -106,14 +125,10 @@ json_boolean = either(json_true, json_false)
 
 json_number = adapt(lambda s: float(s.slice()), regex(re.compile(r'-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?')))
 
-json_string_open = literal('"')
 json_string_body = regex(re.compile(r'(?:[^"\\]+|\\.)*'))
-json_string_close = literal('"')
-json_string = label("string", between(
-    json_string_open,
-    adapt(lambda ba: "".join(chunk.slice() for chunk in ba.slice()),
-          until(json_string_close, json_string_body)),
-    json_string_close))
+json_string = label("string", adapt(
+    lambda t: "".join(chunk.slice() for chunk in t[1][0].slice()),
+    chain(literal('"'), many_till(json_string_body, literal('"')))))
 
 # Explicit forward declaration for recursive types.
 JsonValue = Union[None, bool, float, str, List['JsonValue'], Dict[str, 'JsonValue']]
@@ -123,19 +138,20 @@ def make_json_value() -> Callable[[Position[str]], ParseResult[JsonValue, str]]:
     ))
 json_value = lazy(make_json_value)
 
-json_list_elems = until(literal("]"), json_value, literal(","))
-json_list = label("list", adapt(lambda ba: ba.slice(),
-                  between(literal("["), json_list_elems, literal("]"))))
+json_list = label("list", adapt(lambda t: t[1].slice(),
+                  chain(literal("["), sepby(json_value, literal(",")), literal("]"))))
 
-json_object_kv = adapt(lambda kv: (kv[0], kv[2]), chain(json_string, literal(":"), json_value))
-json_object_elems = adapt(lambda kvs: dict(kvs.slice()), until(literal("}"), json_object_kv, literal(",")))
-json_object = label("object", between(literal("{"), json_object_elems, literal("}")))
+json_object_kv = label("member", adapt(lambda kv: (kv[0], kv[2]), chain(json_string, literal(":"), json_value)))
+json_object = label("object", adapt(lambda t: dict(t[1].slice()),
+                    chain(literal("{"), sepby(json_object_kv, literal(",")), literal("}"))))
 
 parse_json = label("JSON", adapt(lambda parts: parts[0], chain(json_value, eof)))
 ```
 
 `json_value` is defined recursively (a JSON value can contain a list of
-JSON values), so it has to be built lazily (`lazy(make_json_value)`) —
+JSON values), so the *parser* has to be built lazily
+(`lazy(make_json_value)`; this is about constructing the grammar, not
+about deferring the values it builds, which every `adapt` does) —
 `json_list`/`json_object` aren't assigned yet at the point `make_json_value`
 is *defined*, only by the time it's first *called*.
 
@@ -157,7 +173,7 @@ result.is_error()  # True
 ```
 
 Walking `.cause` from the outermost frame down to the innermost —
-exactly what `label` and `chain`/`until`'s automatic error-chaining
+exactly what `label` and `chain`/`many_till`'s automatic error-chaining
 produce with no extra code — turns `[1,2,]`'s failure into a real stack
 trace instead of a single flat message:
 
@@ -179,20 +195,112 @@ that gets a source-line caret — is exactly where parsing stopped making
 progress. `offset_to_location` turns that deepest frame's absolute
 offset into a 1-indexed `(line, column)` pair for the person reading it.
 
+### The parse tree: provenance for free
+
+Nothing in `parse_json` above records positions, and no builder was
+written with provenance in mind. Yet the raw result of the parse is a
+tree that knows exactly where every value came from, because `adapt`
+defers the build. `get_tree()` gives that tree; `get_value()` gives the
+built value:
+
+```python
+from parsemonad import children, force, select, start_of
+
+src = '{"a":2,"b":[1,2,2],"c":{"d":null}}'
+tree, _ = parse_json(start_of(src)).get_tree()
+
+# Which 2 is root["b"][1]?
+members = {force(k): v for k, v in map(children, select(tree, "member"))}
+two = children(members["b"])[1]
+two.span     # (14, 15)
+two.text()   # '2'
+force(two)   # 2.0
+
+# Edit that one in place, leaving every other byte of the document alone.
+src[:two.span[0]] + "9" + src[two.span[1]:]
+# '{"a":2,"b":[1,9,2],"c":{"d":null}}'
+
+force(tree)  # {'a': 2.0, 'b': [1.0, 2.0, 2.0], 'c': {'d': None}}
+```
+
+The tree is navigated by the names `label` gives rules. `children(node)`
+is the labelled nodes directly below `node`, looking through the
+unlabelled plumbing between them (the adapts inside `tok`, punctuation,
+a builder that only reshapes a tuple); `walk(node)` is the labelled tree
+depth first in source order; `select(node, *names)` matches a path of
+label names by descent, like XPath's `//`. Labelling a rule is therefore
+part of designing a grammar, not only its error messages: an unlabelled
+rule is still parsed and still built, but it does not appear as a node
+you can ask for. The one grammar change the example above needed was
+`label("member", ...)` on the key/value rule, so keys pair with values.
+Every `Node` also has `.names` (a label over an `either` stacks onto the
+branch's node rather than wrapping it, so a list is one node named both
+`list` and `a JSON value`), `.span`, `.text()`, and `.value`, the raw
+pieces the rule matched, for anyone debugging a grammar.
+
+Two consequences of building late are worth knowing. Builders run when
+you `force`, not during the parse, so a builder cannot steer the parse
+by raising, and should not read `get_context`, whose scope has ended by
+then; use the value specs (`is_a`, `keys`) or a parser for checks that
+must fail a branch. And a build runs at most once: `force` caches on the
+node, and returns containers unchanged when nothing inside them was a
+node, so forcing a tree twice is free and forcing a tree with no adapts
+in it is the identity.
+
+A grammar with two stages, where one parse's output is another's input,
+keeps both in the tree if the second stage is written as a rule rather
+than called inside a builder: `reparse(derive, inner, parser)` runs
+`parser`, derives the next stage's text from its value, runs `inner`
+over that, and places `inner`'s Nodes under `parser`'s. The classic
+case is a lexer feeding a parser, and `examples/lexer_parser.py` is
+that: an S-expression lexer over `str` whose tokens are labelled Nodes,
+and a parser over the list of those Nodes, so a parsed list's leaves
+are the lexer's tokens and its span is a range of token indices that
+the tokens themselves map back to the file. When the next stage's input is a
+view of an input already parsed, `reparse` runs the inner grammar in
+place, over that window of the same Store, so its Nodes are in the
+outer coordinates with nothing to map.
+
+Staging is a choice, not a requirement. The markdown example is one
+grammar over the file, block rules and inline rules together, and its
+tree has the same shape and the same file spans a staged version would
+give: `select(tree, "paragraph")[-1]` is a Node over the paragraph's
+characters, its `bold span` and `text` children are over theirs. A
+paragraph's line breaks are in the tree as newlines, and the `Text`
+builder turns them into spaces: the tree keeps what the file says, the
+value gets the convenience.
+
+Everything built on top of a span — turning an edit to a node into a
+patch on the original, tracking it through later edits — is
+deliberately left to the caller. `parsemonad`'s job ends
+at producing a tree that knows where it came from, in the coordinates
+of whatever it parsed.
+
 ## API
 
 ### Core types
 
 | Name | Description |
 |---|---|
-| `Store(data)` | The one backing sequence (`str`/`list`) a whole parse runs over. Constructed once per parse. |
-| `Position(store, index)` | A cursor into a `Store` — `(store, index)`, comparable when two positions share a store. |
+| `Store(data, parent=None)` | The one backing sequence (`str`/`list`) a parse runs over. Constructed once per parse by `start_of`; `reparse` makes one per stage, with the stage before it as `parent`, so any Store leads back to the original input. |
+| `Position(store, index, end=None)` | A cursor into a `Store`, comparable when two positions share a store. `end` is where its input stops: the Store's length, or the edge of the window `reparse` runs an inner grammar in. |
 | `start_of(data)` | Wraps `data` in a fresh `Store` and returns a `Position` at its start — the usual way to begin a parse. |
 | `ParseError(error, offset, cause=None, generic=False)` | A failure: a message, an absolute `(start, end)` offset, and an optional `cause` (the more specific error this one wraps). |
-| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_value()` / `.get_error()`. |
+| `ParseResult(v, remaining)` | The result of running a parser: either a success value or a `ParseError`, plus the resulting `Position`. `.is_success()` / `.is_error()` / `.get_error()`; `.get_value()` gives `(built value, remaining)`; `.get_tree()` gives `(raw tree, remaining)`, the Node tree with every build still deferred. |
 | `made_progress(start, err)` | True if `err` reflects real progress past `start` — the position comparison `either`/`zero_or_more`/`optional` use to decide whether to swallow a failure or propagate it. |
 | `offset_of(position)` | The absolute `(start, end)` offset for a `Position`. |
 | `offset_to_location(bounded_string, index)` | Converts an absolute index into a 1-indexed `(line, column)` pair, for presenting an error to a person. |
+
+### The parse tree
+
+| Name | Description |
+|---|---|
+| `Node` | What `adapt` returns: `.bld`, `.value` (the raw pieces the rule matched, which may hold Nodes), `.span` (the `(start, end)` range of input consumed), `.store`, `.names` (the labels on this rule, innermost first) and `.name` (the innermost). `.text()` is the consumed input; `force(node)` builds. |
+| `Span` | `Tuple[int, int]`: a `Node.span`. The same shape as an error's offset but a different thing: a genuine extent of input, `(i, i)` for a rule that consumed nothing. |
+| `force(x)` | Performs every deferred build in `x`, children first, caching on each Node; tuples, arrays and dicts are rebuilt around their forced contents only if something inside changed. |
+| `children(node)` | The labelled Nodes directly below `node`, in source order, looking through unlabelled Nodes. |
+| `walk(node)` | `node` and every labelled Node below it, depth first, in source order. |
+| `select(node, *names)` | The Nodes below `node` matching a path of label names, each step a descendant of the last, deduplicated, in source order. |
 
 ### String primitives
 
@@ -214,6 +322,13 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `BoundedArray(l, start=None, end=None)` | A self-contained, sliceable/indexable view of matched items — the array analogue of `BoundedString`. |
 | `BoundedObject(obj, ba=None)` | A view into a `dict` for incremental processing of key-value pairs. |
 
+### Value specs
+
+| Name | Description |
+|---|---|
+| `is_a(t)` | A value-level spec: the value itself if `isinstance(v, t)`, else raises `ParseError`. |
+| `keys(name, req, opt={})` | clojure.spec's `s/keys`: validates a fixed, order-independent set of keys directly against a `dict`, raising a `ParseError` (with chained `.cause`) on the first missing/invalid key. |
+
 ### Generic combinators
 
 | Name | Description |
@@ -223,17 +338,20 @@ offset into a 1-indexed `(line, column)` pair for the person reading it.
 | `zero_or_more(parser)` | Repeats `parser` zero or more times; a failure with real progress propagates instead of ending the loop. |
 | `one_or_more(parser)` | Like `zero_or_more`, but fails if zero matches occur. |
 | `optional(parser, bottom)` | `parser`, or `bottom()` if it fails without progress. A failure with progress still propagates. |
-| `until(terminator, element_parser, separator_parser=None)` | Repeatedly parses `element_parser` (optionally separated by `separator_parser`) until `terminator` matches (peeked, not consumed). |
-| `sepby1(element_parser, separator_parser)` | One or more `element_parser`s separated by `separator_parser`, with no terminator to check for — stops cleanly on the first no-progress failure. Prefer `until` when there's a specific terminator token to look for. |
+| `many_till(element_parser, end_parser)` | Zero or more `element_parser`s up to and including `end_parser`, checked first at every position; gives `(elements, end_value)`. Parsec's `manyTill`. |
+| `sepby1(element_parser, separator_parser)` | One or more `element_parser`s separated by `separator_parser`; separators are discarded. Ends quietly where a separator-then-element step fails without consuming input, and propagates where it fails after consuming. Hutton & Meijer's `sepby1`. For a bracketed list write `chain(open, sepby(p, sep), close)`. |
 | `sepby(element_parser, separator_parser)` | Like `sepby1`, but succeeds with an empty result instead of failing when nothing matches. |
 | `between(open_parser, inside_parser, close_parser)` | Parses `inside_parser` bracketed by `open_parser`/`close_parser`, keeping only the inside value. |
 | `chainl1(p, op)` | One or more `p`s separated by `op`, folded left-associatively using the combining function each `op` match returns. |
 | `chainr1(p, op)` | Like `chainl1`, but folds right-associatively. |
 | `chainl(p, op, default)` / `chainr(p, op, default)` | Like `chainl1`/`chainr1`, but return `default` instead of failing when `p` doesn't match at all. |
 | `entire(parser)` | Requires `parser` to consume all remaining input. |
+| `reparse(derive, inner, parser, locate=None)` | Runs `parser`, then runs `inner` over `derive(value)`, the next stage's input; gives `Reparsed(outer, inner)`. Two-stage parsing as one rule, so the second stage's Nodes sit under the first's in the parse tree. A derived input that is a view (`BoundedString`/`BoundedArray`) of an input already parsed is parsed in place, in that input's coordinates. Any other input gets a fresh Store; a failure in it is re-based with `locate(derived, i)`, by default at the token for a list of Nodes. |
+| `kind(name)` | Over a list of Nodes from an earlier stage, matches one that `label(name, ...)` produced. |
+| `source_span(node)` | Where a Node is in the original input, whichever stage made it: itself, or through the earlier-stage Nodes it consumed. |
 | `eof` | Succeeds only at the end of input; use as the last step of a top-level `chain(...)`. |
-| `adapt(bld, parser)` | Transforms a successful parse's value with `bld`. |
-| `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`. |
+| `adapt(bld, parser)` | Transforms a successful parse's value with `bld`, deferred: returns a `Node` holding `bld`, the value and the span, built by `force`. |
+| `label(name, parser)` | Wraps a failure with a named frame (`"Failed to parse {name}"`), chaining the original as `.cause`; on success, names the `Node` so it can be found with `children`/`select`. |
 | `lazy(get_parser)` | Defers building a parser until first use — needed for recursive grammars. |
 | `uncurry(f)` | Converts an `f(a, b, ...)` into `f((a, b, ...))`, for feeding `chain`'s tuple results into ordinary functions. |
 
@@ -338,12 +456,99 @@ repl(parse_json)
 formatter, and `format_error`/`format_result` are what's actually under
 the hood of every error transcript shown earlier in this README.
 
+## Beyond text: parsing a `dict` into a record
+
+Everything above parses `str`. But "parse, don't validate" applies just
+as much to a `dict` you got from `json.load` or an API payload — you
+want a real `UserRecord`, not a `dict` every caller re-checks — and
+`parsemonad`'s error-chaining (`ParseError`, `.cause`) is just as useful
+there, even though a `dict`'s keys have no sequence for a `Position` to
+walk. This is the same shape as Clojure's
+[`clojure.spec`](https://clojure.org/guides/spec): `s/keys` validates
+(and conforms) a fixed, known set of keys directly against a map,
+order-independent, which is a different job from `s/map-of`'s "process
+an open-ended, homogeneous sequence of entries" (that's what
+`BoundedObject` is for). `is_a`/`keys` are the `s/keys` analogue: value-level
+specs, `Callable[[Any], A]` that raise `ParseError` (with a chained
+`.cause`) instead of returning `ParseResult`, since there's no remaining
+`Position` to hand back.
+
+```python
+from parsemonad import ParseError, is_a, keys
+
+UserRecord = keys("UserRecord",
+    req={"name": is_a(str), "age": is_a(int)},
+    opt={"email": is_a(str)})
+
+UserRecord({"name": "Ada", "age": 36})  # {'name': 'Ada', 'age': 36}
+UserRecord({"age": 36, "name": "Ada"})  # order doesn't matter: same result
+
+UserRecord({"name": "Ada", "age": "thirty-six"})
+# ParseError: UserRecord: bad value for 'age'
+#   caused by: expected int, got 'thirty-six'
+```
+
+Every `ParseError` `keys`/`is_a` raise carries a `(0, 0)` offset — a
+deliberate stand-in for "no position." A `dict` has no source text to
+point a caret at, so `format_error` (which needs a real `str` and real
+offsets) doesn't apply here — only `ParseError.cause` does, walked by
+hand as shown above. That's the actual boundary of what carries over
+from text parsing to structured data: the *shape* of composable,
+chained failure, not the source-position machinery that's specific to
+sequences.
+
+## Deprecated combinators
+
+### `until`
+
+`until(terminator, element_parser, separator_parser=None)` is deprecated
+and warns when constructed. It still behaves as it did, and will be
+removed in a later release. Don't use it in new grammars, for four
+reasons:
+
+1. **It was two combinators in one.** "Elements up to a closer" (a string
+   body, the inside of `**bold**`) and "a separated list inside brackets"
+   are different shapes, and the literature keeps them apart: Parsec's
+   `manyTill p end` for the first, Hutton & Meijer's
+   `bracket open (p \`sepby\` sep) close` for the second.
+2. **It named the terminator without consuming it**, so every caller had
+   to name it a second time in the `between` that did consume it:
+   `between(open, until(close, p, sep), close)`.
+3. **It discarded the separators and the terminator.** A grammar that
+   wants to keep them (to build a lossless tree, or to report where a
+   comma was) could not.
+4. **It decided commitment by a flag, not by position.** Everything else
+   in the library judges a failed attempt by `made_progress`: did it
+   consume input. `until`, and the first versions of `sepby1`,
+   `chainl1` and `chainr1`, instead committed on "the separator
+   succeeded", which for a zero-width separator meant committing to
+   nothing and then failing on the element after it. Those three are now
+   the paper's compositions over `chain` and `zero_or_more` and judge by
+   position; see the design notes.
+
+Each use has a direct replacement, and the replacements report the same
+error positions (the message differs: where `until` said what element it
+expected, the closer now says what closer it expected):
+
+```python
+# a run of elements up to a closer: the closer is consumed and returned
+between(literal('"'), until(literal('"'), chunk), literal('"'))
+chain(literal('"'), many_till(chunk, literal('"')))          # -> ('"', (chunks, '"'))
+
+# a separated list inside brackets
+between(literal("["), until(literal("]"), item, literal(",")), literal("]"))
+chain(literal("["), sepby(item, literal(",")), literal("]"))  # -> ("[", items, "]")
+
+# the same list, keeping the separators
+chain(literal("["), optional(chain(item, zero_or_more(chain(literal(","), item))), lambda: None), literal("]"))
+```
+
 ## Design notes
 
 `parsemonad` grew out of a concrete bug: a parser combinator that decides
 "has this branch tried and failed, or is it still in progress" purely
 from *whether it consumed input*, the way Parsec's `<|>` does, rather
-than requiring every combinator to remember and forward a flag. Two
+than requiring every combinator to remember and forward a flag. Three
 migrations shaped the current design:
 
 1. Splitting a parse's backing sequence (`Store`) from its live cursor
@@ -355,23 +560,76 @@ migrations shaped the current design:
    between, and broke twice in practice when a new wrapper forgot to —
    with `made_progress(start, err)`, computed fresh at each decision
    point from two positions that are always available anyway.
+3. Making `adapt` lazy. It began as a note at the bottom of the module
+   ("bld functions could be lazy") and became the answer to a question
+   from a sibling project about provenance: how does an edit to a parsed
+   value find its way back to the input? The first attempts added
+   position-carrying wrappers (`spanned`, `adapt_spanned`) that every
+   rule wanting a span had to opt into, and the grammars that used them
+   grew builders that did arithmetic on spans. Deferring the build made
+   all of that unnecessary. The parser already knows the extent of every
+   rule — the `Position` it was handed and the one it returned — and
+   `adapt` was the one place that threw it away. Keeping it, and keeping
+   the raw pieces alongside the builder, turns every parse into a
+   concrete syntax tree for free; `force` is the fold that was being run
+   eagerly before. As with the other two migrations, the move was from
+   carrying something by hand to reading it off what is already there.
 
-`chainl1`/`chainr1`/`sepby1`/`sepby` (added later) come from Hutton &
-Meijer's ["Monadic Parser
+`chainl1`/`chainr1`/`sepby1`/`sepby` come from Hutton & Meijer's
+["Monadic Parser
 Combinators"](https://www.cs.nott.ac.uk/~pszgmh/monparsing.pdf) (1996) —
 the paper this whole approach descends from — ported onto `Position`/
-`made_progress` instead of the paper's list-of-results/`backtrackable`
-model. Porting them surfaced a real bug worth noting: the first
-implementation gated "did the operand/element after a matched operator/
-separator fail" on `made_progress` computed from *before* the operator
-was tried, which only worked by accident because every operator in the
-first round of tests happened to consume input. A zero-width operator
-(matches without consuming anything) exposed that the check was wrong —
-once the operator has matched, what follows is mandatory and must always
-propagate on failure, not something to re-evaluate for "did *this*
-attempt make progress." Fixed the same way `chain` already handles it:
-unconditional propagation once an earlier step in the same sequence has
-succeeded.
+`made_progress` instead of the paper's list-of-results model. They are
+written as the paper writes them, as compositions over `chain` and
+`zero_or_more` (`sepby1 p sep = do {x <- p; xs <- many (do {sep; p});
+return (x:xs)}`), so that the one rule about commitment lives in one
+place: a step that fails without consuming input is an ordinary end of
+the sequence, and a step that fails after consuming input propagates.
+
+That rule took three versions to get right, and the history is worth
+recording. The first port gated "the element after a matched separator
+failed" on `made_progress` measured from *before* the separator, which
+only worked because every separator in the first tests consumed input.
+A zero-width separator exposed it, and the fix at the time was to make
+the element after any matched separator mandatory, judged by a flag
+("the separator succeeded") rather than by position. That fix had a
+consequence nobody checked: a zero-width separator always succeeds, so
+the element after it was always mandatory, so `sepby1(p, literal(""))`
+could not succeed on any input at all, and neither could `chainl1` with
+a zero-width operator. The paper's semantics give the right answer:
+`sepby1 p (return ()) == many1 p`. A separator that consumed nothing has
+committed to nothing, and the element "after" it failing just means the
+sequence is over. The compositions above make that fall out of `chain`
+and `zero_or_more` without a special case, which is the same argument
+the first design note makes for `made_progress` over a `backtrackable`
+flag. `until`, which was built the flag way, is deprecated (see above).
+
+### Where the ideas come from
+
+The library descends from one paper, but not every idea in it does, and
+the newer ones lean on other traditions. This is the map.
+
+| Idea in `parsemonad` | Lines up with | What differs |
+|---|---|---|
+| The combinator vocabulary: `chain`, `either`, `zero_or_more`, `one_or_more`, `sepby1`, `chainl1`, `chainr1`, `between` | Hutton & Meijer, ["Monadic Parser Combinators"](https://www.cs.nott.ac.uk/~pszgmh/monparsing.pdf) (1996), and Hutton's ["Monadic Parsing in Haskell"](https://www.cs.tufts.edu/~nr/cs257/archive/graham-hutton/monadic-parsing-jfp.pdf) (1998) | Written as the paper writes them, over `chain` and `zero_or_more`, but on a `Position` rather than the paper's list-of-results model. |
+| `get_context` / `with_context`, the reader monad | The paper's offside rule, section 8, "the parameterised state-reader monad": an environment the parser reads but does not thread | Same idea, used for the same kind of thing (layout, indentation). |
+| `made_progress`: commitment decided by whether a branch consumed input | Leijen & Meijer, ["Parsec: Direct Style Monadic Parser Combinators for the Real World"](https://www.cs.tufts.edu/~nr/cs257/archive/daan-leijen/parsec.pdf) (2001), whose results are tagged `Consumed` or `Empty` | Parsec carries the fact as a tag on every result; here it is computed at each decision point by comparing two Positions that are always available. Hutton & Meijer's choice operator has no such notion: it concatenates both alternatives' results. |
+| The `Store` / `Position` split: one input object per parse, cursors compared by identity | Own. The nearest kin is Parsec's and Megaparsec's parser state, which pairs the remaining input with a source position | Those keep the remaining input in the state; here the input is never resliced, and the Store exists to give the comparison in `made_progress` something to be relative to. |
+| Lazy `adapt`: the parse result is a `Node` tree with spans, and `force` is the fold that builds values | Lossless concrete syntax trees: Roslyn's [red-green trees](https://ericlippert.com/2012/06/08/red-green-trees/) and rust-analyzer's [rowan](https://rust-lang.github.io/rust-analyzer/syntax/index.html), where the full-fidelity tree is primary and the typed view is derived | Hutton & Meijer build values eagerly through `return` and bind, and nothing remembers where a value came from. Here the builders are the typed view, deferred. |
+| Labelled rules as the navigation vocabulary: `children`, `walk`, `select` | tree-sitter's named nodes, where only rules the grammar names appear in the tree a consumer walks | Here the same `label` names an error frame and a tree node, so the names that explain a failure are the names you navigate by. |
+| Staged grammars: a parser over a list of an earlier grammar's `Node`s, matched by `kind` | Parsec being polymorphic over its token stream, so a parser can run over a lexer's tokens as readily as over characters | Hutton & Meijer argue the opposite in section 7, that `token` and `junk` make a separate lexer unnecessary. Both are available here; `examples/json_parser.py` is the one-grammar way and `examples/lexer_parser.py` the staged way. |
+| `reparse` in place: an inner grammar run over a window of the same input, `Position.end`, Nodes in the outer coordinates | [tree-sitter-markdown](https://github.com/tree-sitter-grammars/tree-sitter-markdown), which is two grammars, block and inline, the inline one run over included ranges of the same file | Arrived at from the other direction, as a combinator rather than a parser API. The markdown example was built this way, then rewritten as one grammar once it was clear the tree came out the same. |
+| Re-basing an inner stage's errors when it ran over a fresh Store | Megaparsec's `region` combinator (since 5.3.0), which rewrites the errors a wrapped parser raises | Here the rewrite is a position map (`locate`), defaulted for a list of Nodes to the token the error happened on. |
+| Whitespace skipped around a token and excluded from its span (`tok`) | The convention in [pest](https://pest.rs) and [chumsky](https://github.com/zesterer/chumsky): padding belongs to the rule outside, the span to the rule inside | Only a convention here; the paper's `token` combinator skips trailing junk and gives it no span, because it has no spans. |
+
+So the lineage is: the vocabulary and the reader monad from Hutton &
+Meijer; the commitment rule from Parsec's semantics, by a different
+mechanism; the Store and Position split our own; and the parse tree and
+staging closer to the lossless-tree and tree-sitter traditions than to
+anything in the monadic parsing papers, which build values eagerly and
+parse in one pass. The one idea that runs through all of it is the
+first design note's: read a fact off what the parse already has, a
+Position, a span, a label, rather than carry it by hand.
 
 ## License
 
